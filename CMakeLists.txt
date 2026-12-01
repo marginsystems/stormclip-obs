@@ -59,3 +59,16 @@ target_sources(
 target_compile_features(${CMAKE_PROJECT_NAME} PRIVATE cxx_std_17)
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
+
+# Ship the GPL-2.0 license with every binary package.
+if(APPLE)
+  target_add_resource(${CMAKE_PROJECT_NAME} "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+elseif(WIN32)
+  install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" DESTINATION "${CMAKE_PROJECT_NAME}" RENAME "LICENSE.txt")
+elseif(UNIX)
+  install(
+    FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+    DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/doc/${CMAKE_PROJECT_NAME}"
+    RENAME "copyright"
+  )
+endif()

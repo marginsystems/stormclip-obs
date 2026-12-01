@@ -19,6 +19,7 @@ $ProjectRoot = Resolve-Path -Path "$PSScriptRoot/../.."
 $BuildSpec = Get-Content -Path "${ProjectRoot}/buildspec.json" -Raw | ConvertFrom-Json
 $Name = $BuildSpec.name
 $Installer = "${ProjectRoot}\release\${Name}-$($BuildSpec.version)-windows-x64-Installer.exe"
+$ZipArchive = "${ProjectRoot}\release\${Name}-$($BuildSpec.version)-windows-x64.zip"
 $Installed = "${env:ProgramData}\obs-studio\plugins\${Name}"
 $Work = Join-Path $env:RUNNER_TEMP "stormclip-selftest"
 $script:Failed = $false
@@ -51,6 +52,18 @@ Check "its texts came with it" (Test-Path -Path "${Installed}\data\locale\en-US.
 Check "the licence came with it" (Test-Path -Path "${Installed}\LICENSE.txt")
 Check "debug files stayed out" (@(Get-ChildItem -Path $Installed -Recurse -Filter '*.pdb').Count -eq 0)
 Check "it can be removed again" (@(Get-ChildItem -Path $Installed -Filter 'unins*.exe').Count -eq 1)
+
+if ( Test-Path -Path $ZipArchive ) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $Zip = [System.IO.Compression.ZipFile]::OpenRead($ZipArchive)
+    try {
+        $Entries = @($Zip.Entries | ForEach-Object { $_.FullName })
+        Check "the Windows zip includes LICENSE.txt" (($Entries -match 'LICENSE\.txt$').Count -ge 1)
+        Check "the Windows zip excludes debug pdb files" (($Entries -match '\.pdb$').Count -eq 0)
+    } finally {
+        $Zip.Dispose()
+    }
+}
 
 # OBS Studio needs Media Foundation, which a Windows Server does not have until it is asked for.
 if ( Get-Command Get-WindowsFeature -ErrorAction SilentlyContinue ) {
