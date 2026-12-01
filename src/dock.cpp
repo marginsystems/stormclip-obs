@@ -26,24 +26,41 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <plugin-support.h>
 
 #include <QDesktopServices>
+#include <QDir>
 #include <QDockWidget>
 #include <QFileInfo>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include <memory>
+
 namespace stormclip {
 
 namespace {
 
 const char *const kDashboard = "https://stormclip.live/dashboard";
+const char *const kSelfTestSentinel = ".stormclip-selftest";
 
 QString tr_(const char *key)
 {
 	return QString::fromUtf8(obs_module_text(key));
 }
 
+struct ScopeReset {
+	bool &flag;
+	~ScopeReset() { flag = false; }
+};
+
 } // namespace
+
+bool isSelfTestArmed()
+{
+	const QString folder = qEnvironmentVariable("STORMCLIP_SELFTEST");
+	if (folder.isEmpty() || !QFileInfo(folder).isDir())
+		return false;
+	return QFileInfo(QDir(folder).filePath(QString::fromUtf8(kSelfTestSentinel))).isFile();
+}
 
 Dock::Dock(QWidget *parent) : QWidget(parent)
 {
@@ -70,21 +87,37 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	connect(button_, &QPushButton::clicked, this, &Dock::apply);
 	connect(open, &QPushButton::clicked, this,
 		[]() { QDesktopServices::openUrl(QUrl(QString::fromUtf8(kDashboard))); });
+}
 
-	refresh();
+void Dock::prepareShutdown()
+{
+	shuttingDown_ = true;
+	if (selfTestTimer_)
+		selfTestTimer_->stop();
+	if (button_)
+		button_->setEnabled(false);
 }
 
 void Dock::refresh()
 {
+	if (applying_ || shuttingDown_)
+		return;
 	const Preset preset;
 	const Current current = readCurrent();
+	if (!lastProfile_.empty() && current.profile != lastProfile_) {
+		pendingRestart_ = false;
+		note_->setText(QString());
+	}
+	lastProfile_ = current.profile;
+
 	if (current.encoder.id.empty()) {
 		status_->setText(tr_("Dock.NoEncoder"));
 		detail_->setText(QString());
 		button_->setEnabled(false);
 		return;
 	}
-	status_->setText(tr_(current.matches ? "Dock.Matches" : "Dock.Differs"));
+	const bool activeMatch = current.matches && !pendingRestart_;
+	status_->setText(tr_(activeMatch ? "Dock.Matches" : "Dock.Differs"));
 	detail_->setText(tr_("Dock.Preset")
 				 .arg(preset.maxHeight)
 				 .arg(preset.videoKbps)
@@ -99,12 +132,28 @@ void Dock::refresh()
 
 void Dock::apply()
 {
-	const Applied applied = applyPreset();
+	if (applying_ || shuttingDown_)
+		return;
+	applying_ = true;
+	button_->setEnabled(false);
+	Applied applied;
+	{
+		ScopeReset reset{applying_};
+		applied = applyPreset();
+	}
+	if (shuttingDown_)
+		return;
+
+	pendingRestart_ = applied.outcome == Outcome::AppliedAfterRestart || applied.outcome == Outcome::FailedInPlace;
 	switch (applied.outcome) {
 	case Outcome::Applied:
-		note_->setText(applied.previousProfile.empty()
-				       ? tr_("Dock.Applied")
-				       : tr_("Dock.AppliedKept").arg(QString::fromStdString(applied.previousProfile)));
+		if (applied.previousProfile.empty())
+			note_->setText(tr_("Dock.Applied"));
+		else if (applied.reusedExisting)
+			note_->setText(
+				tr_("Dock.AppliedExisting").arg(QString::fromStdString(applied.previousProfile)));
+		else
+			note_->setText(tr_("Dock.AppliedKept").arg(QString::fromStdString(applied.previousProfile)));
 		break;
 	case Outcome::AppliedAfterRestart:
 		note_->setText(tr_("Dock.Restart"));
@@ -122,11 +171,15 @@ void Dock::apply()
 		note_->setText(tr_("Dock.FailedInPlace"));
 		break;
 	}
+	// Update lastProfile_ before refresh() so switching into StormClip does not clear the note we just set.
+	lastProfile_ = readCurrent().profile;
 	refresh();
 }
 
 void Dock::selfTest()
 {
+	if (!isSelfTestArmed() || shuttingDown_)
+		return;
 	const Current before = readCurrent();
 	obs_log(LOG_INFO, "selftest before: profile=%s encoder=%s matches=%d busy=%d", before.profile.c_str(),
 		before.encoder.id.c_str(), before.matches, before.busy);
@@ -140,19 +193,22 @@ void Dock::selfTest()
 		holder->show();
 	}
 
-	// STORMCLIP_SELFTEST can name a folder: every frame of the change is then saved there as a picture.
 	const QString folder = qEnvironmentVariable("STORMCLIP_SELFTEST");
-	const bool save = QFileInfo(folder).isDir();
 	auto *frames = new QTimer(this);
-	auto *count = new int(0);
-	const auto capture = [this, folder, save, count]() {
-		if (save)
-			grab().save(QStringLiteral("%1/frame-%2.png").arg(folder).arg(*count, 2, 10, QLatin1Char('0')));
+	selfTestTimer_ = frames;
+	auto count = std::make_shared<int>(0);
+	const auto capture = [this, folder, count]() {
+		grab().save(QStringLiteral("%1/frame-%2.png").arg(folder).arg(*count, 2, 10, QLatin1Char('0')));
 		obs_log(LOG_INFO, "selftest frame %02d: status=%dpx detail=%dpx note=%dpx", *count, status_->height(),
 			detail_->height(), note_->height());
 		(*count)++;
 	};
 	connect(frames, &QTimer::timeout, this, [this, frames, count, capture]() {
+		if (shuttingDown_) {
+			frames->stop();
+			frames->deleteLater();
+			return;
+		}
 		// The first frame is the dock at rest, laid out; the button is pressed right after it.
 		capture();
 		if (*count == 1)
@@ -161,7 +217,6 @@ void Dock::selfTest()
 			return;
 		frames->stop();
 		frames->deleteLater();
-		delete count;
 
 		const Current after = readCurrent();
 		obs_log(LOG_INFO, "selftest after: profile=%s matches=%d note=%s", after.profile.c_str(), after.matches,
@@ -169,14 +224,34 @@ void Dock::selfTest()
 		// What OBS itself now holds for the stream, not what the files say.
 		OBSEncoderAutoRelease live = obs_get_encoder_by_name("advanced_video_stream");
 		OBSDataAutoRelease settings = live ? obs_encoder_get_settings(live) : nullptr;
-		obs_log(LOG_INFO, "selftest live encoder: id=%s bitrate=%lld keyint_sec=%lld",
-			live ? obs_encoder_get_id(live) : "none",
+		const char *rc = settings ? obs_data_get_string(settings, "rate_control") : "";
+		const char *profile = settings ? obs_data_get_string(settings, "profile") : "";
+		const long long bf =
+			(settings && obs_data_has_user_value(settings, "bf")) ? obs_data_get_int(settings, "bf") : -1LL;
+		long long bframes = -1LL;
+		if (settings && obs_data_has_user_value(settings, "bframes")) {
+			obs_data_item_t *item = obs_data_item_byname(settings, "bframes");
+			if (item) {
+				if (obs_data_item_gettype(item) == OBS_DATA_BOOLEAN)
+					bframes = obs_data_item_get_bool(item) ? 1LL : 0LL;
+				else if (obs_data_item_gettype(item) == OBS_DATA_NUMBER)
+					bframes = obs_data_item_get_int(item);
+				obs_data_item_release(&item);
+			}
+		}
+		obs_log(LOG_INFO,
+			"selftest live encoder: id=%s rate_control=%s bitrate=%lld keyint_sec=%lld profile=%s bf=%lld bframes=%lld",
+			live ? obs_encoder_get_id(live) : "none", (rc && *rc) ? rc : "none",
 			settings ? obs_data_get_int(settings, "bitrate") : -1LL,
-			settings ? obs_data_get_int(settings, "keyint_sec") : -1LL);
+			settings ? obs_data_get_int(settings, "keyint_sec") : -1LL,
+			(profile && *profile) ? profile : "none", bf, bframes);
 		obs_log(LOG_INFO, "selftest done");
 	});
 	// Not before the dock has been laid out at its size.
-	QTimer::singleShot(200, frames, [frames]() { frames->start(16); });
+	QTimer::singleShot(200, frames, [this, frames]() {
+		if (!shuttingDown_)
+			frames->start(16);
+	});
 }
 
 } // namespace stormclip

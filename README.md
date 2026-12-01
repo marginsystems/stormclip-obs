@@ -10,7 +10,7 @@ The button makes a profile named `StormClip`, as a copy of the profile you are u
 
 | Setting | Value |
 | --- | --- |
-| Encoder | Your machine's hardware H.264 encoder (Apple, NVIDIA, AMD or Intel), or x264 when there is none |
+| Encoder | Your machine's CBR-capable hardware H.264 encoder (Apple Silicon on macOS 13+, NVIDIA, AMD, Intel or Linux VA-API), or x264 / OpenH264 when there is none |
 | Rate control | CBR, 6000 kbps |
 | Keyframe interval | 2 seconds |
 | Profile | High, B-frames off |
@@ -31,17 +31,17 @@ The dock appears at the right side of OBS the first time the plugin runs. After 
 
 ## Requirements
 
-OBS Studio 31.1.1 or later, on macOS 12 or later (Apple Silicon and Intel), Windows 10 or 11 (x64), or Ubuntu 24.04 (x86_64).
+OBS Studio 31.1.1 or later on macOS 12 or later (Apple Silicon and Intel) and Windows 10 or 11 (x64); on Ubuntu 24.04 (x86_64), the current OBS Studio release from `ppa:obsproject/obs-studio`.
 
 ## Install
 
 Downloads are on the [releases page](https://github.com/marginsystems/stormclip-obs/releases). Until the first release is there, build it from source. Close OBS Studio before you install, and start it again afterwards.
 
-**Windows:** run `stormclip-<version>-windows-x64-Installer.exe`. It has one screen with an Install button. The setup program is not code-signed yet, so Windows shows "Windows protected your PC" first: choose More info, then Run anyway. To remove the plugin, use Windows' own list of installed apps.
+**Windows:** run `stormclip-<version>-windows-x64-Installer.exe`. It has one screen with an Install button. The setup program is not code-signed yet, so Windows shows "Windows protected your PC" first: choose More info, then Run anyway. To remove the plugin, use Windows' own list of installed apps. For a **portable** copy of OBS Studio (which ignores `ProgramData`), unzip `stormclip-<version>-windows-x64.zip` into your portable OBS folder's `plugins\` folder. That gives `plugins\stormclip\` with `bin\64bit\` and `data\` inside, which is the layout OBS 33+ reads. On OBS 31–32, move `plugins\stormclip\bin\64bit\*` into `obs-plugins\64bit\` and `plugins\stormclip\data\` into `data\obs-plugins\stormclip\` by hand.
 
 **macOS:** open `stormclip-<version>-macos-universal.pkg` when the release has one. Otherwise unzip `stormclip-<version>-macos-universal.zip` and move `stormclip.plugin` into `~/Library/Application Support/obs-studio/plugins/` (in Finder: Go, Go to Folder; make the `plugins` folder when it is not there). Both are signed and notarized by Apple, so macOS opens them without a warning. To remove the plugin, delete `stormclip.plugin` from that folder.
 
-**Ubuntu 24.04:** install the `.deb` with `sudo apt install ./<file>.deb`.
+**Ubuntu 24.04:** install the `.deb` with `sudo apt install ./<file>.deb` (for native PPA OBS Studio; Flatpak OBS runs sandboxed and does not load system `.deb` plugins).
 
 ## Build
 
