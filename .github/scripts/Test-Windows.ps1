@@ -151,13 +151,29 @@ FPSCommon=30
     $Made = "${Config}\basic\profiles\StormClip"
     $FrameFiles = @(Get-ChildItem -Path $Frames -Filter 'frame-*.png' -ErrorAction SilentlyContinue)
     Check "every frame of the change was drawn" ($FrameFiles.Count -ge 40)
-    $NoteHeights = @(if ( $Log ) {
-        Select-String -Path $LogFile -Pattern 'selftest frame \d+: .*note=(\d+)px' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Select-Object -Unique
+    $NoteSeq = @(if ( $Log ) {
+        Select-String -Path $LogFile -Pattern 'selftest frame \d+: .*note=(\d+)px' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value }
     })
+    $NoteHeights = @($NoteSeq | Select-Object -Unique)
+    $SmoothAnimation = $false
+    if ( $NoteSeq.Count -ge 2 ) {
+        $StartHeight = $NoteSeq[0]
+        $EndHeight = $NoteSeq[-1]
+        $Span = [Math]::Abs($EndHeight - $StartHeight)
+        $MaxStep = 0
+        for ( $i = 1; $i -lt $NoteSeq.Count; $i++ ) {
+            $Step = [Math]::Abs($NoteSeq[$i] - $NoteSeq[$i - 1])
+            if ( $Step -gt $MaxStep ) { $MaxStep = $Step }
+        }
+        $Low = [Math]::Min($StartHeight, $EndHeight)
+        $High = [Math]::Max($StartHeight, $EndHeight)
+        $IntermediateCount = @($NoteHeights | Where-Object { $_ -gt $Low -and $_ -lt $High }).Count
+        $SmoothAnimation = ($Span -gt 0) -and ($IntermediateCount -ge 2) -and ($MaxStep -lt $Span)
+    }
     $FirstFrame = Join-Path $Frames 'frame-00.png'
     $LastFrame = Join-Path $Frames 'frame-39.png'
     $FramesDiffer = (Test-Path $FirstFrame) -and (Test-Path $LastFrame) -and ((Get-FileHash $FirstFrame).Hash -ne (Get-FileHash $LastFrame).Hash)
-    Check "the dock animated smoothly across frames ($($NoteHeights.Count) distinct note heights)" ($NoteHeights.Count -ge 3 -and $FramesDiffer)
+    Check "the dock animated smoothly across frames ($($NoteHeights.Count) distinct note heights)" ($SmoothAnimation -and $FramesDiffer)
     Check-File "the plugin loaded" $LogFile '\[stormclip\] loaded'
     Check "OBS exited cleanly" $GracefulExit
     Check-File "the plugin unloaded cleanly on exit" $LogFile '\[stormclip\] unloaded'
