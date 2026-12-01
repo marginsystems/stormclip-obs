@@ -125,8 +125,8 @@ package() {
 
       rm ${project_root}/release/${config}/${product_name}.pkg
     } else {
-      mv ${project_root}/release/${config}/${product_name}.pkg \
-        ${project_root}/release/${output_name}.pkg
+      # Do not publish an unsigned installer under the release name; drop the staged copy.
+      rm ${project_root}/release/${config}/${product_name}.pkg
     }
 
     if (( codesign && notarize )) {
