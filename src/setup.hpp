@@ -60,6 +60,8 @@ struct Applied {
 	Outcome outcome = Outcome::Failed;
 	/** The profile that was in use before, when it was another one; it is left as it was. */
 	std::string previousProfile;
+	/** True when an existing StormClip profile was switched to rather than duplicated from previousProfile. */
+	bool reusedExisting = false;
 };
 
 /** Make or update the StormClip profile, switch to it, and have OBS load it. */

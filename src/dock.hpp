@@ -20,12 +20,19 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #pragma once
 
+#include <QPointer>
 #include <QPushButton>
+#include <QTimer>
 #include <QWidget>
+
+#include <string>
 
 namespace stormclip {
 
 class SwapLabel;
+
+/** True only when STORMCLIP_SELFTEST points to an existing folder opted in with a .stormclip-selftest sentinel. */
+bool isSelfTestArmed();
 
 class Dock : public QWidget {
 	Q_OBJECT
@@ -33,11 +40,14 @@ class Dock : public QWidget {
 public:
 	explicit Dock(QWidget *parent = nullptr);
 
+	/** Stop timers and block further frontend calls when OBS begins exiting. */
+	void prepareShutdown();
+
 public slots:
 	/** Read OBS again: the profile, the encoder, whether something is running. */
 	void refresh();
 	/**
-	 * Press the button once and write what happened to OBS's log. Run with STORMCLIP_SELFTEST set
+	 * Press the button once and write what happened to OBS's log. Run with STORMCLIP_SELFTEST armed
 	 * (scripts/selftest-macos.sh), so the whole path is checked in a real OBS without a person clicking.
 	 */
 	void selfTest();
@@ -50,6 +60,11 @@ private:
 	SwapLabel *detail_ = nullptr;
 	SwapLabel *note_ = nullptr;
 	QPushButton *button_ = nullptr;
+	QPointer<QTimer> selfTestTimer_;
+	std::string lastProfile_;
+	bool applying_ = false;
+	bool pendingRestart_ = false;
+	bool shuttingDown_ = false;
 };
 
 } // namespace stormclip

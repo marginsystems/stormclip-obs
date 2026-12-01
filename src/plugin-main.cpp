@@ -35,19 +35,23 @@ namespace {
 const char *const kDockId = "stormclip-dock";
 
 QPointer<stormclip::Dock> dock;
+bool callbackRegistered = false;
+bool frontendExited = false;
 
 /**
  * OBS adds a plugin's dock hidden, to be found in its Docks menu. The first time this plugin runs it
  * puts the dock at the window's right side instead, so installing it is enough to see it. After that
  * the dock is wherever the person left it, closed included: OBS keeps that itself.
  */
-void showOnce()
+void showOnce(bool offscreen)
 {
 	char *marker = obs_module_config_path("dock-shown");
 	if (!marker)
 		return;
 	if (!os_file_exists(marker)) {
 		if (auto *holder = qobject_cast<QDockWidget *>(dock->parentWidget())) {
+			if (offscreen)
+				holder->setAttribute(Qt::WA_DontShowOnScreen);
 			holder->setFloating(false);
 			holder->setVisible(true);
 			obs_log(LOG_INFO, "first run: the dock is shown at the right side");
@@ -64,13 +68,28 @@ void showOnce()
 void onFrontendEvent(enum obs_frontend_event event, void *)
 {
 	switch (event) {
+	case OBS_FRONTEND_EVENT_EXIT:
+		frontendExited = true;
+		if (dock)
+			dock->prepareShutdown();
+		if (callbackRegistered) {
+			obs_frontend_remove_event_callback(onFrontendEvent, nullptr);
+			callbackRegistered = false;
+		}
+		break;
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
 	case OBS_FRONTEND_EVENT_PROFILE_CHANGED:
+	case OBS_FRONTEND_EVENT_STREAMING_STARTING:
 	case OBS_FRONTEND_EVENT_STREAMING_STARTED:
+	case OBS_FRONTEND_EVENT_STREAMING_STOPPING:
 	case OBS_FRONTEND_EVENT_STREAMING_STOPPED:
+	case OBS_FRONTEND_EVENT_RECORDING_STARTING:
 	case OBS_FRONTEND_EVENT_RECORDING_STARTED:
+	case OBS_FRONTEND_EVENT_RECORDING_STOPPING:
 	case OBS_FRONTEND_EVENT_RECORDING_STOPPED:
+	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTING:
 	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED:
+	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPING:
 	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED:
 	case OBS_FRONTEND_EVENT_VIRTUALCAM_STARTED:
 	case OBS_FRONTEND_EVENT_VIRTUALCAM_STOPPED:
@@ -78,8 +97,9 @@ void onFrontendEvent(enum obs_frontend_event event, void *)
 		if (dock)
 			QMetaObject::invokeMethod(dock, "refresh", Qt::QueuedConnection);
 		if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING && dock) {
-			showOnce();
-			if (qEnvironmentVariableIsSet("STORMCLIP_SELFTEST"))
+			const bool selfTest = stormclip::isSelfTestArmed();
+			showOnce(selfTest);
+			if (selfTest)
 				QMetaObject::invokeMethod(dock, "selfTest", Qt::QueuedConnection);
 		}
 		break;
@@ -102,6 +122,8 @@ MODULE_EXPORT const char *obs_module_description(void)
 
 bool obs_module_load(void)
 {
+	frontendExited = false;
+	callbackRegistered = false;
 	auto *window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
 	if (!window) {
 		obs_log(LOG_WARNING, "no main window: the dock was not added");
@@ -114,12 +136,23 @@ bool obs_module_load(void)
 		return true;
 	}
 	obs_frontend_add_event_callback(onFrontendEvent, nullptr);
+	callbackRegistered = true;
 	obs_log(LOG_INFO, "loaded (version %s)", PLUGIN_VERSION);
 	return true;
 }
 
 void obs_module_unload(void)
 {
-	obs_frontend_remove_event_callback(onFrontendEvent, nullptr);
+	// On a normal OBS shutdown, OBS_FRONTEND_EVENT_EXIT already ran before OBS tore down the frontend API.
+	if (!frontendExited) {
+		if (callbackRegistered) {
+			obs_frontend_remove_event_callback(onFrontendEvent, nullptr);
+			callbackRegistered = false;
+		}
+		if (dock) {
+			dock->prepareShutdown();
+			obs_frontend_remove_dock(kDockId);
+		}
+	}
 	obs_log(LOG_INFO, "unloaded");
 }

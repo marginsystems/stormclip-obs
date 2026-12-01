@@ -64,6 +64,9 @@ struct Setting {
 /** The preset as that encoder's own settings: constant bitrate, the keyframe interval, High profile, no B-frames. */
 std::vector<Setting> encoderSettings(const std::string &encoderId, const Preset &preset);
 
+/** Whether this encoder id is an Apple VideoToolbox or VA-API encoder whose CBR support must be probed at runtime. */
+bool needsCbrCapabilityCheck(const std::string &encoderId);
+
 /** The output size for a canvas: the canvas itself, or scaled down to the preset's height with even sides. */
 std::pair<int, int> fitOutput(int width, int height, int maxHeight);
 

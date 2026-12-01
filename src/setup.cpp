@@ -25,6 +25,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 
 namespace stormclip {
@@ -34,6 +35,15 @@ const char *const kProfileName = "StormClip";
 namespace {
 
 const char *const kEncoderFile = "streamEncoder.json";
+
+bool supportsCbr(const char *id)
+{
+	OBSDataAutoRelease defaults = obs_encoder_defaults(id);
+	if (!defaults)
+		return false;
+	const char *rc = obs_data_get_string(defaults, "rate_control");
+	return rc && astrcmpi(rc, "CBR") == 0;
+}
 
 std::vector<std::string> h264Encoders()
 {
@@ -46,6 +56,8 @@ std::vector<std::string> h264Encoders()
 		if (!codec || strcmp(codec, "h264") != 0)
 			continue;
 		if (obs_get_encoder_caps(id) & (OBS_ENCODER_CAP_DEPRECATED | OBS_ENCODER_CAP_INTERNAL))
+			continue;
+		if (needsCbrCapabilityCheck(id) && !supportsCbr(id))
 			continue;
 		ids.emplace_back(id);
 	}
@@ -70,20 +82,37 @@ std::vector<std::string> profiles()
 	return names;
 }
 
-std::string encoderFilePath()
+std::string currentProfileDir()
 {
 	char *dir = obs_frontend_get_current_profile_path();
 	std::string path = dir ? dir : "";
 	bfree(dir);
+	return path;
+}
+
+std::string encoderFilePath()
+{
+	std::string path = currentProfileDir();
 	if (!path.empty())
 		path += std::string("/") + kEncoderFile;
 	return path;
 }
 
+bool outputRunning(obs_output_t *raw)
+{
+	OBSOutputAutoRelease out = raw;
+	if (!out)
+		return false;
+	return obs_output_active(out) || obs_output_get_active_delay(out) > 0;
+}
+
 bool busy()
 {
 	return obs_frontend_streaming_active() || obs_frontend_recording_active() ||
-	       obs_frontend_replay_buffer_active() || obs_frontend_virtualcam_active();
+	       obs_frontend_replay_buffer_active() || obs_frontend_virtualcam_active() || obs_video_active() ||
+	       outputRunning(obs_frontend_get_streaming_output()) ||
+	       outputRunning(obs_frontend_get_recording_output()) ||
+	       outputRunning(obs_frontend_get_replay_buffer_output());
 }
 
 bool advancedMode(config_t *config)
@@ -105,6 +134,57 @@ std::string streamTrackBitrate(config_t *config)
 	if (track < 1 || track > 6)
 		track = 1;
 	return "Track" + std::to_string(track) + "Bitrate";
+}
+
+bool hasNonEmptyString(obs_data_t *data, const char *key)
+{
+	const char *val = obs_data_get_string(data, key);
+	return val && *val != '\0';
+}
+
+bool hasConflictingOverride(const std::string &encoderId, obs_data_t *data)
+{
+	if (encoderId == "obs_nvenc_h264_tex" || encoderId == "ffmpeg_nvenc") {
+		const char *tune = obs_data_get_string(data, "tune");
+		// NVENC's UHQ tune forces at least 4 B-frames inside obs-nvenc.
+		if (tune && astrcmpi(tune, "uhq") == 0)
+			return true;
+		if (hasNonEmptyString(data, "opts") || hasNonEmptyString(data, "ffmpeg_opts"))
+			return true;
+	} else if (encoderId == "h264_texture_amf" || encoderId == "ffmpeg_vaapi_tex" ||
+		   encoderId == "ffmpeg_openh264") {
+		if (hasNonEmptyString(data, "ffmpeg_opts"))
+			return true;
+	} else if (encoderId == "obs_qsv11_v2") {
+		// obs-qsv11 lets a leftover "bf" user value override "bframes".
+		if (obs_data_has_user_value(data, "bf") && obs_data_get_int(data, "bf") != 0)
+			return true;
+	} else if (encoderId == "obs_x264") {
+		if (obs_data_get_bool(data, "use_bufsize") || hasNonEmptyString(data, "x264opts"))
+			return true;
+	}
+	return false;
+}
+
+void clearConflictingOverrides(const std::string &encoderId, obs_data_t *data)
+{
+	if (encoderId == "obs_nvenc_h264_tex" || encoderId == "ffmpeg_nvenc") {
+		const char *tune = obs_data_get_string(data, "tune");
+		if (tune && astrcmpi(tune, "uhq") == 0)
+			obs_data_set_string(data, "tune", "hq");
+		obs_data_erase(data, "opts");
+		obs_data_erase(data, "ffmpeg_opts");
+	} else if (encoderId == "h264_texture_amf" || encoderId == "ffmpeg_vaapi_tex" ||
+		   encoderId == "ffmpeg_openh264") {
+		obs_data_erase(data, "ffmpeg_opts");
+	} else if (encoderId == "obs_qsv11_v2") {
+		obs_data_erase(data, "bf");
+	} else if (encoderId == "obs_x264") {
+		obs_data_set_bool(data, "use_bufsize", false);
+		obs_data_erase(data, "x264opts");
+	} else if (encoderId.rfind("com.apple.videotoolbox.videoencoder", 0) == 0) {
+		obs_data_erase(data, "limit_bitrate");
+	}
 }
 
 /** A value the streamer or the preset wrote; one the file leaves out is the encoder's default, which is not the preset's. */
@@ -139,15 +219,83 @@ void put(obs_data_t *data, const Setting &setting)
 }
 
 /**
+ * Pick another profile to bounce through so OBS reloads StormClip's encoder settings without popping
+ * up OBS's audio-restart modal (triggered when Audio SampleRate or ChannelSetup differs) and without
+ * triggering OAuth network reloads when an unauthenticated profile is available.
+ */
+std::string pickReloadProfile(config_t *currentConfig, const std::string &currentDir,
+			      const std::vector<std::string> &names, const std::string &preferred)
+{
+	const uint64_t curRateRaw = config_get_uint(currentConfig, "Audio", "SampleRate");
+	const uint64_t curRate = curRateRaw != 0 ? curRateRaw : 48000;
+	const char *curChRaw = config_get_string(currentConfig, "Audio", "ChannelSetup");
+	const std::string curChannels = (curChRaw && *curChRaw) ? curChRaw : "Stereo";
+
+	std::string bestNoAuth;
+	std::string bestWithAuth;
+	bool preferredSafe = false;
+	bool preferredNoAuth = false;
+
+	std::error_code ec;
+	const std::filesystem::path profilesDir = std::filesystem::u8path(currentDir).parent_path();
+	if (profilesDir.empty() || !std::filesystem::exists(profilesDir, ec))
+		return "";
+
+	for (const auto &entry : std::filesystem::directory_iterator(profilesDir, ec)) {
+		if (!entry.is_directory(ec))
+			continue;
+		const std::filesystem::path iniPath = entry.path() / "basic.ini";
+		config_t *cfg = nullptr;
+		if (config_open(&cfg, iniPath.u8string().c_str(), CONFIG_OPEN_EXISTING) != CONFIG_SUCCESS || !cfg)
+			continue;
+
+		const char *nameRaw = config_get_string(cfg, "General", "Name");
+		const std::string name = (nameRaw && *nameRaw) ? nameRaw : entry.path().filename().u8string();
+		const uint64_t rateRaw = config_get_uint(cfg, "Audio", "SampleRate");
+		const uint64_t rate = rateRaw != 0 ? rateRaw : 48000;
+		const char *chRaw = config_get_string(cfg, "Audio", "ChannelSetup");
+		const std::string channels = (chRaw && *chRaw) ? chRaw : "Stereo";
+		const char *authRaw = config_get_string(cfg, "Auth", "Type");
+		const bool hasAuth = authRaw && *authRaw != '\0';
+		config_close(cfg);
+
+		if (name == kProfileName || std::find(names.begin(), names.end(), name) == names.end())
+			continue;
+		// Match OBSBasic::GetRestartRequirements in both directions (including OBS defaults 48000 / Stereo).
+		if (curRate != rate || curChannels != channels)
+			continue;
+
+		if (name == preferred) {
+			preferredSafe = true;
+			preferredNoAuth = !hasAuth;
+		}
+		if (!hasAuth && bestNoAuth.empty())
+			bestNoAuth = name;
+		else if (hasAuth && bestWithAuth.empty())
+			bestWithAuth = name;
+	}
+
+	if (preferredSafe && preferredNoAuth)
+		return preferred;
+	if (!bestNoAuth.empty())
+		return bestNoAuth;
+	if (preferredSafe)
+		return preferred;
+	return bestWithAuth;
+}
+
+/**
  * A step failed after OBS was moved to the StormClip profile. OBS goes back to the profile that was in
  * use, so a failure never leaves the streamer on a profile that holds only part of the preset; what was
  * written of it stays in the StormClip profile, and the next press writes all of it again.
  */
 Applied backOut(Applied result)
 {
-	// With no other profile to go back to, the press was made on the StormClip profile itself, and
-	// there is nothing to undo it with: the dock says that it may be half set.
+	// With no other profile to go back to, the press was made on the StormClip profile itself:
+	// make sure we are not left stranded on the temporary reload profile, then report partial state.
 	if (result.previousProfile.empty()) {
+		if (currentProfile() != kProfileName)
+			obs_frontend_set_current_profile(kProfileName);
 		result.outcome = Outcome::FailedInPlace;
 		return result;
 	}
@@ -171,14 +319,19 @@ Current readCurrent()
 	if (!config || current.encoder.id.empty() || !advancedMode(config) ||
 	    streamEncoder(config) != current.encoder.id)
 		return current;
+	if (config_get_bool(config, "Stream1", "EnableMultitrackVideo"))
+		return current;
+	if (config_get_int(config, "AdvOut", "RescaleFilter") != 0 || config_get_bool(config, "AdvOut", "Rescale"))
+		return current;
 	if (static_cast<int>(config_get_uint(config, "Video", "OutputCY")) > preset.maxHeight)
 		return current;
 	if (static_cast<int>(config_get_uint(config, "AdvOut", streamTrackBitrate(config).c_str())) != preset.audioKbps)
 		return current;
 
 	const std::string path = encoderFilePath();
-	OBSDataAutoRelease data = path.empty() ? nullptr : obs_data_create_from_json_file_safe(path.c_str(), "bak");
-	if (!data)
+	// Read streamEncoder.json directly (matching OBS's AdvancedOutput, which does not fall back to .bak).
+	OBSDataAutoRelease data = path.empty() ? nullptr : obs_data_create_from_json_file(path.c_str());
+	if (!data || hasConflictingOverride(current.encoder.id, data))
 		return current;
 	const std::vector<Setting> wanted = encoderSettings(current.encoder.id, preset);
 	current.matches =
@@ -205,25 +358,29 @@ Applied applyPreset()
 	if (before != kProfileName) {
 		result.previousProfile = before;
 		// A copy of the profile in use keeps where the stream goes, the audio setup and the rest of it.
-		if (std::find(names.begin(), names.end(), kProfileName) != names.end())
+		if (std::find(names.begin(), names.end(), kProfileName) != names.end()) {
+			result.reusedExisting = true;
 			obs_frontend_set_current_profile(kProfileName);
-		else
+		} else {
 			obs_frontend_duplicate_profile(kProfileName);
+		}
 		if (currentProfile() != kProfileName)
 			return backOut(result);
 	}
 
 	config_t *config = obs_frontend_get_profile_config();
+	const std::string dir = currentProfileDir();
 	const std::string path = encoderFilePath();
-	if (!config || path.empty())
+	if (!config || dir.empty() || path.empty())
 		return backOut(result);
 
-	// The streamer's other choices for this encoder stay; another encoder's settings mean nothing to it.
+	// The streamer's other choices for this encoder stay; overrides that defeat the preset are cleared.
 	OBSDataAutoRelease data;
 	if (advancedMode(config) && streamEncoder(config) == encoder.id)
-		data = obs_data_create_from_json_file_safe(path.c_str(), "bak");
+		data = obs_data_create_from_json_file(path.c_str());
 	if (!data)
 		data = obs_data_create();
+	clearConflictingOverrides(encoder.id, data);
 	for (const Setting &setting : encoderSettings(encoder.id, preset))
 		put(data, setting);
 	if (!obs_data_save_json_safe(data, path.c_str(), "tmp", "bak"))
@@ -231,6 +388,9 @@ Applied applyPreset()
 
 	config_set_string(config, "Output", "Mode", "Advanced");
 	config_set_string(config, "AdvOut", "Encoder", encoder.id.c_str());
+	config_set_bool(config, "Stream1", "EnableMultitrackVideo", false);
+	config_set_int(config, "AdvOut", "RescaleFilter", 0);
+	config_set_bool(config, "AdvOut", "Rescale", false);
 	config_set_uint(config, "AdvOut", streamTrackBitrate(config).c_str(), static_cast<uint64_t>(preset.audioKbps));
 	const int width = static_cast<int>(config_get_uint(config, "Video", "OutputCX"));
 	const int height = static_cast<int>(config_get_uint(config, "Video", "OutputCY"));
@@ -243,19 +403,19 @@ Applied applyPreset()
 		return backOut(result);
 
 	// OBS reads a profile's encoder when it switches to it, and has no call to read it again. So it
-	// leaves the profile and comes back.
-	std::string other = result.previousProfile;
-	if (other.empty()) {
-		const auto found = std::find_if(names.begin(), names.end(),
-						[](const std::string &name) { return name != kProfileName; });
-		if (found != names.end())
-			other = *found;
-	}
+	// leaves the profile through a compatible second profile and comes back.
+	const std::string other = pickReloadProfile(config, dir, names, result.previousProfile);
 	if (other.empty()) {
 		result.outcome = Outcome::AppliedAfterRestart;
 		return result;
 	}
 	obs_frontend_set_current_profile(other.c_str());
+	if (currentProfile() != other) {
+		if (currentProfile() != kProfileName)
+			return backOut(result);
+		result.outcome = Outcome::AppliedAfterRestart;
+		return result;
+	}
 	obs_frontend_set_current_profile(kProfileName);
 	if (currentProfile() != kProfileName)
 		return backOut(result);
