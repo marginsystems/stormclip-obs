@@ -136,7 +136,7 @@ FPSCommon=30
     if ( ! $Process.HasExited ) {
         $Process.Refresh()
         if ( $Process.CloseMainWindow() ) {
-            $GracefulExit = $Process.WaitForExit(15000)
+            $GracefulExit = $Process.WaitForExit(15000) -and ($Process.ExitCode -eq 0)
         }
         if ( ! $Process.HasExited ) { Stop-Process -Id $Process.Id -Force }
     } else {
