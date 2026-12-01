@@ -60,13 +60,22 @@ function Package {
     Remove-Item @RemoveArgs
 
     Log-Group "Archiving ${ProductName}..."
-    $CompressArgs = @{
-        Path = (Get-ChildItem -Path "${ProjectRoot}/release/${Configuration}" -Exclude "${OutputName}*.*")
-        CompressionLevel = 'Optimal'
-        DestinationPath = "${ProjectRoot}/release/${OutputName}.zip"
-        Verbose = ($Env:CI -ne $null)
+    $ZipStage = Join-Path ([System.IO.Path]::GetTempPath()) ("${OutputName}-zip-" + [guid]::NewGuid().ToString('N'))
+    try {
+        $StagePlugin = Join-Path $ZipStage $ProductName
+        Copy-Item -Path "${ProjectRoot}/release/${Configuration}/${ProductName}" -Destination $StagePlugin -Recurse -Force
+        Get-ChildItem -Path $StagePlugin -Recurse -Filter '*.pdb' | Remove-Item -Force
+        Copy-Item -Path "${ProjectRoot}/LICENSE" -Destination (Join-Path $StagePlugin 'LICENSE.txt') -Force
+        $CompressArgs = @{
+            Path = $StagePlugin
+            CompressionLevel = 'Optimal'
+            DestinationPath = "${ProjectRoot}/release/${OutputName}.zip"
+            Verbose = ($Env:CI -ne $null)
+        }
+        Compress-Archive -Force @CompressArgs
+    } finally {
+        Remove-Item -Path $ZipStage -Recurse -Force -ErrorAction SilentlyContinue
     }
-    Compress-Archive -Force @CompressArgs
 
     Log-Group "Building the ${ProductName} setup program..."
     $Iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
