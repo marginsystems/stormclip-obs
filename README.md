@@ -1,59 +1,96 @@
-# OBS Plugin Template
+# StormClip for OBS Studio
 
-## Introduction
+A plugin that connects OBS Studio to [StormClip](https://stormclip.live), the service that turns a stream into captioned vertical clips. It is made by Mergestorm, Inc. It is a third-party plugin and is not affiliated with or endorsed by the OBS Project.
 
-The plugin template is meant to be used as a starting point for OBS Studio plugin development. It includes:
+## What it does today (0.1.0)
 
-* Boilerplate plugin source code
-* A CMake project file
-* GitHub Actions workflows and repository actions
+It adds a **StormClip** dock to OBS with one button, **Use StormClip settings**.
 
-## Supported Build Environments
+The button makes a profile named `StormClip`, as a copy of the profile you are using, and sets it to stream settings that Twitch, Kick and YouTube all accept:
 
-| Platform  | Tool   |
-|-----------|--------|
-| Windows   | Visual Studio 17 2022 |
-| macOS     | XCode 16.0 |
-| Windows, macOS  | CMake 3.30.5 |
-| Ubuntu 24.04 | CMake 3.28.3 |
-| Ubuntu 24.04 | `ninja-build` |
-| Ubuntu 24.04 | `pkg-config`
-| Ubuntu 24.04 | `build-essential` |
+| Setting | Value |
+| --- | --- |
+| Encoder | Your machine's hardware H.264 encoder (Apple, NVIDIA, AMD or Intel), or x264 when there is none |
+| Rate control | CBR, 6000 kbps |
+| Keyframe interval | 2 seconds |
+| Profile | High, B-frames off |
+| Output size | Your output size, scaled down to 1080p when it is larger |
+| Audio | 160 kbps on the stream's track |
 
-## Quick Start
+Your own profile is never changed. Where the stream goes, your scenes and your audio setup carry over to the new profile as they are. To go back, pick your old profile in OBS's Profile menu.
 
-An absolute bare-bones [Quick Start Guide](https://github.com/obsproject/obs-plugintemplate/wiki/Quick-Start-Guide) is available in the wiki.
+The dock appears at the right side of OBS the first time the plugin runs. After that it is wherever you leave it; if you close it, it is in the Docks menu.
 
-## Documentation
+## What is planned
 
-All documentation can be found in the [Plugin Template Wiki](https://github.com/obsproject/obs-plugintemplate/wiki).
+- Connect your StormClip account from the dock, with no server address or stream key to paste.
+- Send the stream to the nearest StormClip ingest.
+- A hotkey that clips the last minute.
+- Tell StormClip where your camera sits in the scene, so clips are framed without guessing.
+- Send the game and the camera as separate pictures, so a clip can show the whole game and a sharp camera.
 
-Suggested reading to get up and running:
+## Requirements
 
-* [Getting started](https://github.com/obsproject/obs-plugintemplate/wiki/Getting-Started)
-* [Build system requirements](https://github.com/obsproject/obs-plugintemplate/wiki/Build-System-Requirements)
-* [Build system options](https://github.com/obsproject/obs-plugintemplate/wiki/CMake-Build-System-Options)
+OBS Studio 31.1.1 or later, on macOS 12 or later (Apple Silicon and Intel), Windows 10 or 11 (x64), or Ubuntu 24.04 (x86_64).
 
-## GitHub Actions & CI
+## Install
 
-Default GitHub Actions workflows are available for the following repository actions:
+There is no release yet. Until there is one, build it from source.
 
-* `push`: Run for commits or tags pushed to `master` or `main` branches.
-* `pr-pull`: Run when a Pull Request has been pushed or synchronized.
-* `dispatch`: Run when triggered by the workflow dispatch in GitHub's user interface.
-* `build-project`: Builds the actual project and is triggered by other workflows.
-* `check-format`: Checks CMake and plugin source code formatting and is triggered by other workflows.
+## Build
 
-The workflows make use of GitHub repository actions (contained in `.github/actions`) and build scripts (contained in `.github/scripts`) which are not needed for local development, but might need to be adjusted if additional/different steps are required to build the plugin.
+The project is built with CMake, from [OBS's plugin template](https://github.com/obsproject/obs-plugintemplate). The first configure downloads OBS's sources and its prebuilt dependencies, which takes a few minutes.
 
-### Retrieving build artifacts
+**macOS** (Xcode 16 or later, CMake 3.28 or later):
 
-Successful builds on GitHub Actions will produce build artifacts that can be downloaded for testing. These artifacts are commonly simple archives and will not contain package installers or installation programs.
+```bash
+scripts/build-macos.sh
+```
 
-### Building a Release
+The plugin is at `build_macos/RelWithDebInfo/stormclip.plugin`. Copy it to `~/Library/Application Support/obs-studio/plugins/`. To sign it for other people's Macs, name a Developer ID certificate from your keychain:
 
-To create a release, an appropriately named tag needs to be pushed to the `main`/`master` branch using semantic versioning (e.g., `12.3.4`, `23.4.5-beta2`). A draft release will be created on the associated repository with generated installer packages or installation programs attached as release artifacts.
+```bash
+CODESIGN_IDENT="Developer ID Application: Name (TEAMID)" scripts/build-macos.sh
+```
 
-## Signing and Notarizing on macOS
+**Windows** (Visual Studio 2022):
 
-Basic concepts of codesigning and notarization on macOS are explained in the correspodning [Wiki article](https://github.com/obsproject/obs-plugintemplate/wiki/Codesigning-On-macOS) which has a specific section for the [GitHub Actions setup](https://github.com/obsproject/obs-plugintemplate/wiki/Codesigning-On-macOS#setting-up-code-signing-for-github-actions).
+```powershell
+cmake --preset windows-x64
+cmake --build --preset windows-x64
+```
+
+**Ubuntu 24.04** (`ninja-build`, `pkg-config`, `build-essential`, and the OBS development packages):
+
+```bash
+cmake --preset ubuntu-x86_64
+cmake --build --preset ubuntu-x86_64
+```
+
+Where each platform is built: Windows on GitHub Actions, Linux on Mergestorm's Surge runners, and the Mac plugin on a Mac, so the signing certificate never leaves it.
+
+## Test
+
+The logic that needs no OBS (which encoder to choose, each encoder's settings, the output size) has its own tests:
+
+```bash
+cmake -S tests -B build_tests
+cmake --build build_tests
+ctest --test-dir build_tests --output-on-failure
+```
+
+On a Mac, the whole plugin is checked in a real OBS:
+
+```bash
+scripts/selftest-macos.sh
+```
+
+It starts OBS on a fresh settings folder of its own, so the settings of the person running it are never read or written. The plugin presses its own button, and the script checks OBS's log and the profile files, and saves every frame of the dock's change as a picture. OBS must not be running when you start it.
+
+## How it is written
+
+Most of this code is written with Claude Code, Anthropic's coding agent, at Mergestorm's direction. Changes land through pull requests with the tests above.
+
+## License
+
+GNU General Public License, version 2 or (at your option) any later version. See [LICENSE](LICENSE).

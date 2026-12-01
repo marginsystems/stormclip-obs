@@ -1,0 +1,14 @@
+# The plugin's logic that needs no OBS, built and run on its own:
+#   cmake -S tests -B build_tests && cmake --build build_tests && ctest --test-dir build_tests --output-on-failure
+cmake_minimum_required(VERSION 3.28)
+
+project(stormclip-tests LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+enable_testing()
+
+add_executable(preset-test preset-test.cpp ../src/preset.cpp)
+target_include_directories(preset-test PRIVATE ../src)
+add_test(NAME preset COMMAND preset-test)
