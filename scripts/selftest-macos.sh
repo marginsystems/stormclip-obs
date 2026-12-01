@@ -27,6 +27,7 @@ home="$(mktemp -d "${TMPDIR:-/tmp}/stormclip-selftest.XXXXXX")"
 config="$home/Library/Application Support/obs-studio"
 profile="$config/basic/profiles/Untitled"
 mkdir -p "$config/plugins" "$profile" "$home/frames"
+: >"$home/frames/.stormclip-selftest"
 cp -R "$plugin" "$config/plugins/"
 if [ "${AS_DOWNLOADED:-0}" = 1 ]; then
   xattr -r -w com.apple.quarantine "0083;$(printf '%x' "$(date +%s)");Safari;" "$config/plugins/$(basename "$plugin")"
@@ -49,18 +50,28 @@ ProfileDir=Untitled
 ConfigOnNewProfile=true
 EOF
 
-# A profile that is nothing like the preset: software encoder, 8000 kbps, B-frames, a 1440p output.
+# A profile in OBS's default Simple mode with settings that conflict with the preset:
+# 1440p output, 320 kbps audio, multitrack video enabled, and output rescale enabled.
 cat >"$profile/basic.ini" <<'EOF'
 [General]
 Name=Untitled
 
 [Output]
-Mode=Advanced
+Mode=Simple
+
+[SimpleOutput]
+VBitrate=8000
+ABitrate=320
+
+[Stream1]
+EnableMultitrackVideo=true
 
 [AdvOut]
 Encoder=obs_x264
 TrackIndex=1
 Track1Bitrate=320
+RescaleFilter=1
+RescaleRes=2560x1440
 
 [Video]
 BaseCX=2560
@@ -70,6 +81,7 @@ OutputCY=1440
 FPSType=0
 FPSCommon=30
 EOF
+echo '{"type":"rtmp_custom","settings":{"server":"rtmp://example.invalid/live","key":"selftest-dummy-key"}}' >"$profile/service.json"
 echo '{"rate_control":"VBR","bitrate":8000,"keyint_sec":0,"bf":2}' >"$profile/streamEncoder.json"
 
 # CFFIXED_USER_HOME moves the home folder for this one process, so OBS reads and writes only in there.
@@ -86,6 +98,12 @@ for _ in $(seq 1 60); do
   kill -0 "$pid" 2>/dev/null || break
   sleep 1
 done
+# Ask OBS to quit gracefully via SIGINT so closeEvent() and obs_module_unload() run.
+kill -INT "$pid" 2>/dev/null || true
+for _ in $(seq 1 10); do
+  kill -0 "$pid" 2>/dev/null || break
+  sleep 1
+done
 kill "$pid" 2>/dev/null || true
 wait "$pid" 2>/dev/null || true
 
@@ -95,7 +113,7 @@ check() {
   local what="$1" file="$2" pattern
   shift 2
   for pattern in "$@"; do
-    if [ ! -f "$file" ] || ! grep -q -- "$pattern" "$file"; then
+    if [ ! -f "$file" ] || ! grep -Eq -- "$pattern" "$file"; then
       echo "FAIL  $what"
       fail=1
       return
@@ -114,15 +132,39 @@ if [ "$frames" -ge 40 ]; then echo "ok    every frame of the change was drawn"; 
   echo "FAIL  every frame of the change was drawn ($frames of 40)"
   fail=1
 fi
+note_heights="$(grep "selftest frame " "$log" 2>/dev/null | sed -En 's/.*note=([0-9]+)px.*/\1/p' | sort -u | wc -l)"
+if [ "$note_heights" -ge 3 ] && [ -f "$home/frames/frame-00.png" ] && [ -f "$home/frames/frame-39.png" ] &&
+  ! cmp -s "$home/frames/frame-00.png" "$home/frames/frame-39.png"; then
+  echo "ok    the dock animated smoothly across frames ($note_heights distinct note heights)"
+else
+  echo "FAIL  the dock animated smoothly across frames ($note_heights distinct note heights)"
+  fail=1
+fi
 check "the dock was shown on this first run" "$log" "first run: the dock is shown"
 check "and that was noted, so it is not forced open again" "$config/plugin_config/stormclip/dock-shown" "1"
 check "the plugin loaded" "$log" "\[stormclip\] loaded"
+check "the plugin unloaded cleanly on exit" "$log" "\[stormclip\] unloaded"
+if awk '/==== Shutting down/{s=1} s && /\[stormclip\] unloaded/{exit} s && /Tried to call obs_frontend_/{f=1} END{exit !f}' "$log" 2>/dev/null; then
+  echo "FAIL  no frontend API teardown errors from stormclip on exit"
+  fail=1
+else
+  echo "ok    no frontend API teardown errors from stormclip on exit"
+fi
 check "the StormClip profile is in use and holds the preset" "$log" "selftest after: profile=StormClip matches=1"
-check "it streams in Advanced mode" "$made/basic.ini" "^Mode=Advanced"
-check "its encoder file holds the preset" "$made/streamEncoder.json" '"bitrate": *6000' '"keyint_sec": *2'
-check "a 1440p output became 1080p" "$made/basic.ini" "^OutputCX=1920" "^OutputCY=1080"
-check "the audio track is 160 kbps" "$made/basic.ini" "^Track1Bitrate=160"
-check "OBS itself holds the new encoder settings, not only the files" "$log" "selftest live encoder: id=[^ ]* bitrate=6000 keyint_sec=2"
-check "the profile it started from still has its own settings" "$profile/basic.ini" "^Encoder=obs_x264" "^OutputCY=1440"
+check "it streams in Advanced mode with overrides disabled" "$made/basic.ini" \
+  "^Mode=Advanced$" "^EnableMultitrackVideo=false$" "^RescaleFilter=0$"
+check "its encoder file holds CBR, 6000 kbps, 2s keyint, High profile and B-frames off" "$made/streamEncoder.json" \
+  '"rate_control": *"CBR"' '"bitrate": *6000' '"keyint_sec": *2' '"profile": *"high"' '("bframes": *false|"bf": *0)'
+check "a 1440p output became 1080p" "$made/basic.ini" "^OutputCX=1920$" "^OutputCY=1080$"
+check "the audio track is 160 kbps" "$made/basic.ini" "^Track1Bitrate=160$"
+check "the stream service carried over to StormClip" "$made/service.json" '"rtmp://example.invalid/live"' '"selftest-dummy-key"'
+expected_enc='[^ ]+'
+if [ "$(uname -m)" = "arm64" ]; then
+  expected_enc='com\.apple\.videotoolbox\.videoencoder\.ave\.avc'
+fi
+check "OBS itself holds the new encoder settings, not only the files" "$log" \
+  "selftest live encoder: id=${expected_enc} rate_control=CBR bitrate=6000 keyint_sec=2 profile=high (bf=0|.*bframes=0)"
+check "the profile it started from still has its own settings" "$profile/basic.ini" "^Mode=Simple$" "^OutputCY=1440$"
 check "the profile it started from still has its own encoder file" "$profile/streamEncoder.json" "8000"
+check "the profile it started from still has its own stream service" "$profile/service.json" '"selftest-dummy-key"'
 exit "$fail"

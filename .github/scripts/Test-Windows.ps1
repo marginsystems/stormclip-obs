@@ -69,13 +69,14 @@ foreach ( $ObsVersion in $ObsVersions ) {
     Invoke-WebRequest -Uri "https://github.com/obsproject/obs-studio/releases/download/${ObsVersion}/OBS-Studio-${ObsVersion}-Windows-x64.zip" -OutFile $Zip
     Expand-Archive -Path $Zip -DestinationPath $Obs -Force
 
-    # Fresh settings for each OBS: one profile that is nothing like the preset (software encoder,
-    # 8000 kbps, a 1440p output), the same one the Mac test starts from.
+    # Fresh settings for each OBS: OBS's default Simple mode, 1440p output, conflicting overrides,
+    # and a dummy service.json to verify stream settings carry over untouched.
     $Config = "${env:APPDATA}\obs-studio"
     if ( Test-Path -Path $Config ) { Rename-Item -Path $Config -NewName "obs-studio-before-${ObsVersion}" }
     $Seed = "${Config}\basic\profiles\Untitled"
     $Frames = Join-Path $Work "frames-${ObsVersion}"
     New-Item -ItemType Directory -Force -Path $Seed, $Frames | Out-Null
+    New-Item -ItemType File -Force -Path (Join-Path $Frames '.stormclip-selftest') | Out-Null
     Set-Content -Path "${Config}\user.ini" -Value @"
 [General]
 FirstRun=true
@@ -91,12 +92,21 @@ ConfigOnNewProfile=true
 Name=Untitled
 
 [Output]
-Mode=Advanced
+Mode=Simple
+
+[SimpleOutput]
+VBitrate=8000
+ABitrate=320
+
+[Stream1]
+EnableMultitrackVideo=true
 
 [AdvOut]
 Encoder=obs_x264
 TrackIndex=1
 Track1Bitrate=320
+RescaleFilter=1
+RescaleRes=2560x1440
 
 [Video]
 BaseCX=2560
@@ -106,6 +116,7 @@ OutputCY=1440
 FPSType=0
 FPSCommon=30
 "@
+    Set-Content -Path "${Seed}\service.json" -Value '{"type":"rtmp_custom","settings":{"server":"rtmp://example.invalid/live","key":"selftest-dummy-key"}}'
     Set-Content -Path "${Seed}\streamEncoder.json" -Value '{"rate_control":"VBR","bitrate":8000,"keyint_sec":0,"bf":2}'
 
     $env:STORMCLIP_SELFTEST = $Frames
@@ -120,7 +131,15 @@ FPSCommon=30
         if ( $Process.HasExited ) { break }
         Start-Sleep -Seconds 1
     }
-    if ( ! $Process.HasExited ) { Stop-Process -Id $Process.Id -Force }
+    $GracefulExit = $false
+    if ( ! $Process.HasExited ) {
+        if ( $Process.CloseMainWindow() ) {
+            $GracefulExit = $Process.WaitForExit(15000)
+        }
+        if ( ! $Process.HasExited ) { Stop-Process -Id $Process.Id -Force }
+    } else {
+        $GracefulExit = $true
+    }
     $LogFile = if ( $Log ) { $Log.FullName } else { "${Work}\no-log" }
 
     if ( $Log ) {
@@ -128,17 +147,31 @@ FPSCommon=30
     }
 
     $Made = "${Config}\basic\profiles\StormClip"
-    Check "every frame of the change was drawn" (@(Get-ChildItem -Path $Frames -Filter 'frame-*.png' -ErrorAction SilentlyContinue).Count -ge 40)
+    $FrameFiles = @(Get-ChildItem -Path $Frames -Filter 'frame-*.png' -ErrorAction SilentlyContinue)
+    Check "every frame of the change was drawn" ($FrameFiles.Count -ge 40)
+    $NoteHeights = @(if ( $Log ) {
+        Select-String -Path $LogFile -Pattern 'selftest frame \d+: .*note=(\d+)px' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Select-Object -Unique
+    })
+    $FirstFrame = Join-Path $Frames 'frame-00.png'
+    $LastFrame = Join-Path $Frames 'frame-39.png'
+    $FramesDiffer = (Test-Path $FirstFrame) -and (Test-Path $LastFrame) -and ((Get-FileHash $FirstFrame).Hash -ne (Get-FileHash $LastFrame).Hash)
+    Check "the dock animated smoothly across frames ($($NoteHeights.Count) distinct note heights)" ($NoteHeights.Count -ge 3 -and $FramesDiffer)
     Check-File "the plugin loaded" $LogFile '\[stormclip\] loaded'
+    if ( $GracefulExit ) {
+        Check-File "the plugin unloaded cleanly on exit" $LogFile '\[stormclip\] unloaded'
+    }
     Check-File "the dock was shown on this first run" $LogFile 'first run: the dock is shown'
+    Check-File "and that was noted, so it is not forced open again" "${Config}\plugin_config\${Name}\dock-shown" '1'
     Check-File "the StormClip profile is in use and holds the preset" $LogFile 'selftest after: profile=StormClip matches=1'
-    Check-File "it streams in Advanced mode" "${Made}\basic.ini" '(?m)^Mode=Advanced\r?$'
-    Check-File "its encoder file holds the preset" "${Made}\streamEncoder.json" '"bitrate": *6000', '"keyint_sec": *2'
+    Check-File "it streams in Advanced mode with overrides disabled" "${Made}\basic.ini" '(?m)^Mode=Advanced\r?$', '(?m)^EnableMultitrackVideo=false\r?$', '(?m)^RescaleFilter=0\r?$'
+    Check-File "its encoder file holds CBR, 6000 kbps, 2s keyint, High profile and B-frames off" "${Made}\streamEncoder.json" '"rate_control": *"CBR"', '"bitrate": *6000', '"keyint_sec": *2', '"profile": *"high"', '("bf": *0|"bframes": *(0|false))'
     Check-File "a 1440p output became 1080p" "${Made}\basic.ini" '(?m)^OutputCX=1920\r?$', '(?m)^OutputCY=1080\r?$'
     Check-File "the audio track is 160 kbps" "${Made}\basic.ini" '(?m)^Track1Bitrate=160\r?$'
-    Check-File "OBS itself holds the new encoder settings, not only the files" $LogFile 'selftest live encoder: id=\S+ bitrate=6000 keyint_sec=2'
-    Check-File "the profile it started from still has its own settings" "${Seed}\basic.ini" '(?m)^Encoder=obs_x264\r?$', '(?m)^OutputCY=1440\r?$'
+    Check-File "the stream service carried over to StormClip" "${Made}\service.json" 'rtmp://example\.invalid/live', 'selftest-dummy-key'
+    Check-File "OBS itself holds the new encoder settings, not only the files" $LogFile 'selftest live encoder: id=\S+ rate_control=CBR bitrate=6000 keyint_sec=2 profile=high (bf=0|.*bframes=0)'
+    Check-File "the profile it started from still has its own settings" "${Seed}\basic.ini" '(?m)^Mode=Simple\r?$', '(?m)^OutputCY=1440\r?$'
     Check-File "the profile it started from still has its own encoder file" "${Seed}\streamEncoder.json" '8000'
+    Check-File "the profile it started from still has its own stream service" "${Seed}\service.json" 'selftest-dummy-key'
 
     # What OBS wrote, for whoever reads a failed run.
     Write-Host "::group::OBS Studio ${ObsVersion} log"

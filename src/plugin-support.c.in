@@ -1,6 +1,7 @@
 /*
-Plugin Name
-Copyright (C) <Year> <Developer> <Email Address>
+StormClip for OBS Studio
+Copyright (C) 2026 Mergestorm, Inc. <contact@mergestorm.ai>
+Derived from the OBS Studio Plugin Template.
 
 This program is free software; you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -26,6 +27,8 @@ void obs_log(int log_level, const char *format, ...)
 	size_t length = 4 + strlen(PLUGIN_NAME) + strlen(format);
 
 	char *template = malloc(length + 1);
+	if (!template)
+		return;
 
 	snprintf(template, length, "[%s] %s", PLUGIN_NAME, format);
 
