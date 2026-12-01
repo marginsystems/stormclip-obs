@@ -45,6 +45,8 @@ if [ "${#notary[@]}" -gt 0 ] && [[ "$ident" != "Developer ID Application:"* ]]; 
 fi
 
 scripts/build-macos.sh
+# Start from a clean staging folder so a stapled ticket or file from an earlier run cannot carry over.
+rm -rf "$stage"
 # The install step copies the plugin to release/ and wraps that copy in an installer package.
 cmake --install build_macos --config "$config" --prefix "$stage" >/dev/null
 plugin="$stage/$name.plugin"
@@ -75,17 +77,18 @@ if [ -n "$installer_ident" ]; then
   fi
   made="$out.pkg"
 else
-  cp "$stage/$name.pkg" "$out.pkg"
+  # Do not leave an unsigned release-named .pkg in release/ when no installer certificate is set.
+  rm -f "$out.pkg"
   if [ "${#notary[@]}" -gt 0 ]; then
     # Apple takes a zip of the bundle; the answer is then attached to the bundle, and that is zipped.
-    ditto -c -k --keepParent "$plugin" "$out.zip"
+    ditto -c -k --norsrc --keepParent "$plugin" "$out.zip"
     notarize "$out.zip"
     xcrun stapler staple "$plugin"
     xcrun stapler validate "$plugin"
     codesign --verify --deep --strict "$plugin"
     notarized=1
   fi
-  ditto -c -k --keepParent "$plugin" "$out.zip"
+  ditto -c -k --norsrc --keepParent "$plugin" "$out.zip"
   made="$out.zip"
 fi
 
@@ -97,5 +100,5 @@ else
   echo "NOT notarized: other people's Macs will refuse it. Fine for this Mac only."
 fi
 if [ -z "$installer_ident" ]; then
-  echo "No installer certificate (CODESIGN_IDENT_INSTALLER), so $out.pkg is unsigned and only the zip is for handing out."
+  echo "No installer certificate (CODESIGN_IDENT_INSTALLER), so only the zip was written to release/."
 fi

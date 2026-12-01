@@ -42,6 +42,8 @@ ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
+; Detect a running OBS Studio on fresh install, upgrade, and uninstall before modifying plugin files.
+AppMutex=OBSStudioCore
 ; OBS holds the plugin's file open while it runs: setup offers to close it, and leaves starting it to the person.
 CloseApplications=yes
 RestartApplications=no
