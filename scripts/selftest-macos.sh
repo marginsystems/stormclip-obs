@@ -4,6 +4,10 @@
 # the plugin presses its own button once (STORMCLIP_SELFTEST), and this reads the log and the files.
 #
 #   cmake --preset macos && cmake --build --preset macos && scripts/selftest-macos.sh
+#   AS_DOWNLOADED=1 scripts/selftest-macos.sh release/RelWithDebInfo/stormclip.plugin
+#
+# AS_DOWNLOADED=1 marks the copy the way a browser marks a download, so macOS checks it before OBS may
+# load it: a plugin that is not notarized fails here, as it would on someone else's Mac.
 #
 # The folder is left behind for a look; its path is printed.
 set -euo pipefail
@@ -24,6 +28,9 @@ config="$home/Library/Application Support/obs-studio"
 profile="$config/basic/profiles/Untitled"
 mkdir -p "$config/plugins" "$profile" "$home/frames"
 cp -R "$plugin" "$config/plugins/"
+if [ "${AS_DOWNLOADED:-0}" = 1 ]; then
+  xattr -r -w com.apple.quarantine "0083;$(printf '%x' "$(date +%s)");Safari;" "$config/plugins/$(basename "$plugin")"
+fi
 
 # OBS's Mac permissions dialog would wait for a click before the main window opens.
 cat >"$config/global.ini" <<'EOF'

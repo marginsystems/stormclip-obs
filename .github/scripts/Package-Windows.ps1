@@ -53,6 +53,7 @@ function Package {
         ErrorAction = 'SilentlyContinue'
         Path = @(
             "${ProjectRoot}/release/${ProductName}-*-windows-*.zip"
+            "${ProjectRoot}/release/${ProductName}-*-windows-*.exe"
         )
     }
 
@@ -66,6 +67,22 @@ function Package {
         Verbose = ($Env:CI -ne $null)
     }
     Compress-Archive -Force @CompressArgs
+
+    Log-Group "Building the ${ProductName} setup program..."
+    $Iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+    if ( ! ( Test-Path -Path $Iscc ) ) {
+        # The runner image usually has Inno Setup; one that does not gets it here.
+        Invoke-External choco install innosetup --no-progress --yes
+    }
+    $IsccArgs = @(
+        "/DAppVersion=${ProductVersion}"
+        "/DPackageDir=${ProjectRoot}\release\${Configuration}"
+        "/DSourceRoot=${ProjectRoot}"
+        "/O${ProjectRoot}\release"
+        "/F${OutputName}-Installer"
+        "${ProjectRoot}\cmake\windows\resources\installer.iss"
+    )
+    Invoke-External $Iscc @IsccArgs
     Log-Group
 }
 

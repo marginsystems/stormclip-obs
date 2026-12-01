@@ -196,6 +196,18 @@ jobs:
           config: ${{ needs.check-event.outputs.config }}
           package: ${{ fromJSON(needs.check-event.outputs.package) }}
 
+      # Runs the setup program, then starts OBS Studio with the plugin in it and has it press its own button.
+      - name: Test Setup Program 🧪
+        run: .github/scripts/Test-Windows.ps1
+
+      - name: Upload Test Frames 🖼️
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.setup.outputs.pluginName }}-selftest-windows-${{ needs.check-event.outputs.commitHash }}
+          path: ${{ runner.temp }}/stormclip-selftest/frames-*
+          if-no-files-found: ignore
+
       - name: Upload Artifacts 📡
         uses: actions/upload-artifact@v4
         with:

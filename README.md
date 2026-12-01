@@ -35,7 +35,13 @@ OBS Studio 31.1.1 or later, on macOS 12 or later (Apple Silicon and Intel), Wind
 
 ## Install
 
-There is no release yet. Until there is one, build it from source.
+Downloads are on the [releases page](https://github.com/marginsystems/stormclip-obs/releases). Until the first release is there, build it from source. Close OBS Studio before you install, and start it again afterwards.
+
+**Windows:** run `stormclip-<version>-windows-x64-Installer.exe`. It has one screen with an Install button. The setup program is not code-signed yet, so Windows shows "Windows protected your PC" first: choose More info, then Run anyway. To remove the plugin, use Windows' own list of installed apps.
+
+**macOS:** open `stormclip-<version>-macos-universal.pkg` when the release has one. Otherwise unzip `stormclip-<version>-macos-universal.zip` and move `stormclip.plugin` into `~/Library/Application Support/obs-studio/plugins/` (in Finder: Go, Go to Folder; make the `plugins` folder when it is not there). Both are signed and notarized by Apple, so macOS opens them without a warning. To remove the plugin, delete `stormclip.plugin` from that folder.
+
+**Ubuntu 24.04:** install the `.deb` with `sudo apt install ./<file>.deb`.
 
 ## Build
 
@@ -67,7 +73,22 @@ cmake --preset ubuntu-x86_64
 cmake --build --preset ubuntu-x86_64
 ```
 
-Where each platform is built: Windows on GitHub Actions, Linux on Mergestorm's Surge runners, and the Mac plugin on a Mac, so the signing certificate never leaves it.
+Where each platform is built: Windows and Linux on GitHub Actions, and the Mac plugin on a Mac, so the signing certificate never leaves it.
+
+## Package
+
+**Windows.** Every build on GitHub Actions also makes the setup program (`cmake/windows/resources/installer.iss`, Inno Setup 6), runs it, and starts OBS Studio with the installed plugin in it (`.github/scripts/Test-Windows.ps1`).
+
+**macOS.** On a Mac that has the certificates:
+
+```bash
+CODESIGN_IDENT="Developer ID Application: Name (TEAMID)" \
+CODESIGN_IDENT_INSTALLER="Developer ID Installer: Name (TEAMID)" \
+NOTARY_KEY_ID=<key id> NOTARY_ISSUER=<issuer id> \
+scripts/package-macos.sh
+```
+
+It builds the plugin, signs it, has Apple notarize it and leaves the download in `release/`: an installer package when there is an installer certificate, a zip of the plugin when there is only the application certificate. The notary key is an App Store Connect API key; the script's first lines say where it looks for the file.
 
 ## Test
 
@@ -86,6 +107,14 @@ scripts/selftest-macos.sh
 ```
 
 It starts OBS on a fresh settings folder of its own, so the settings of the person running it are never read or written. The plugin presses its own button, and the script checks OBS's log and the profile files, and saves every frame of the dock's change as a picture. OBS must not be running when you start it.
+
+To check the plugin the way someone who downloaded it gets it, give the script the packaged copy and mark it as a download:
+
+```bash
+AS_DOWNLOADED=1 scripts/selftest-macos.sh release/RelWithDebInfo/stormclip.plugin
+```
+
+On Windows the same check runs on GitHub Actions after the setup program, against the oldest OBS Studio the plugin supports and a current one.
 
 ## How it is written
 

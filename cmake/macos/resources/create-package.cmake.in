@@ -13,11 +13,23 @@ endif()
 
 make_directory("$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/temp")
 
+# pkgbuild marks a bundle as relocatable unless told otherwise: the installer then looks for another
+# copy of the bundle on the disk (a build folder, a backup) and replaces that one, and OBS never sees
+# the plugin. The component list says the plugin goes where the package puts it.
+set(_components "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/temp/components.plist")
+execute_process(
+  COMMAND /usr/bin/pkgbuild --analyze --root "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/package" "${_components}"
+  COMMAND_ERROR_IS_FATAL ANY)
+execute_process(
+  COMMAND /usr/bin/plutil -replace 0.BundleIsRelocatable -bool NO "${_components}"
+  COMMAND_ERROR_IS_FATAL ANY)
+
 execute_process(
   COMMAND /usr/bin/pkgbuild
-    --identifier '@MACOS_BUNDLEID@'
-    --version '@CMAKE_PROJECT_VERSION@'
+    --identifier "@MACOS_BUNDLEID@"
+    --version "@CMAKE_PROJECT_VERSION@"
     --root "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/package"
+    --component-plist "${_components}"
     "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/temp/@CMAKE_PROJECT_NAME@.pkg"
     COMMAND_ERROR_IS_FATAL ANY
   )
