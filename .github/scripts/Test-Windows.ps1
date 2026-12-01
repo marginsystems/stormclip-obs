@@ -121,8 +121,9 @@ FPSCommon=30
 
     $env:STORMCLIP_SELFTEST = $Frames
     # OBS finds its own files from the folder it is started in.
+    # Leave the main window visible on CI so CloseMainWindow() can deliver WM_CLOSE cleanly.
     $Process = Start-Process -FilePath "${Obs}\bin\64bit\obs64.exe" -WorkingDirectory "${Obs}\bin\64bit" -PassThru `
-        -ArgumentList '--multi', '--minimize-to-tray', '--disable-updater', '--disable-missing-files-check'
+        -ArgumentList '--multi', '--disable-updater', '--disable-missing-files-check'
 
     $Log = $null
     foreach ( $Second in 1..120 ) {
@@ -133,12 +134,13 @@ FPSCommon=30
     }
     $GracefulExit = $false
     if ( ! $Process.HasExited ) {
+        $Process.Refresh()
         if ( $Process.CloseMainWindow() ) {
             $GracefulExit = $Process.WaitForExit(15000)
         }
         if ( ! $Process.HasExited ) { Stop-Process -Id $Process.Id -Force }
     } else {
-        $GracefulExit = $true
+        $GracefulExit = ($Process.ExitCode -eq 0)
     }
     $LogFile = if ( $Log ) { $Log.FullName } else { "${Work}\no-log" }
 
@@ -157,9 +159,8 @@ FPSCommon=30
     $FramesDiffer = (Test-Path $FirstFrame) -and (Test-Path $LastFrame) -and ((Get-FileHash $FirstFrame).Hash -ne (Get-FileHash $LastFrame).Hash)
     Check "the dock animated smoothly across frames ($($NoteHeights.Count) distinct note heights)" ($NoteHeights.Count -ge 3 -and $FramesDiffer)
     Check-File "the plugin loaded" $LogFile '\[stormclip\] loaded'
-    if ( $GracefulExit ) {
-        Check-File "the plugin unloaded cleanly on exit" $LogFile '\[stormclip\] unloaded'
-    }
+    Check "OBS exited cleanly" $GracefulExit
+    Check-File "the plugin unloaded cleanly on exit" $LogFile '\[stormclip\] unloaded'
     Check-File "the dock was shown on this first run" $LogFile 'first run: the dock is shown'
     Check-File "and that was noted, so it is not forced open again" "${Config}\plugin_config\${Name}\dock-shown" '1'
     Check-File "the StormClip profile is in use and holds the preset" $LogFile 'selftest after: profile=StormClip matches=1'
