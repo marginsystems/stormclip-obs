@@ -17,9 +17,11 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 */
 
 #include "dock.hpp"
+#include "http.hpp"
 
-#include <obs-module.h>
 #include <obs-frontend-api.h>
+#include <obs-module.h>
+#include <obs.hpp>
 #include <plugin-support.h>
 #include <util/platform.h>
 
@@ -33,10 +35,14 @@ OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 namespace {
 
 const char *const kDockId = "stormclip-dock";
+const char *const kClipHotkeyName = "stormclip.clip_last_minute";
+const char *const kClipHotkeySaveKey = "stormclip_clip_last_minute_hotkey";
 
 QPointer<stormclip::Dock> dock;
 bool callbackRegistered = false;
+bool saveCallbackRegistered = false;
 bool frontendExited = false;
+obs_hotkey_id clipHotkeyId = OBS_INVALID_HOTKEY_ID;
 
 /**
  * OBS adds a plugin's dock hidden, to be found in its Docks menu. The first time this plugin runs it
@@ -65,6 +71,26 @@ void showOnce(bool offscreen)
 	bfree(marker);
 }
 
+void onClipHotkey(void *, obs_hotkey_id, obs_hotkey_t *, bool pressed)
+{
+	if (!pressed || frontendExited || !dock)
+		return;
+	QMetaObject::invokeMethod(dock, "clipLastMinute", Qt::QueuedConnection);
+}
+
+void onSave(obs_data_t *saveData, bool saving, void *)
+{
+	if (!saveData || clipHotkeyId == OBS_INVALID_HOTKEY_ID)
+		return;
+	if (saving) {
+		OBSDataArrayAutoRelease arr = obs_hotkey_save(clipHotkeyId);
+		obs_data_set_array(saveData, kClipHotkeySaveKey, arr);
+	} else {
+		OBSDataArrayAutoRelease arr = obs_data_get_array(saveData, kClipHotkeySaveKey);
+		obs_hotkey_load(clipHotkeyId, arr);
+	}
+}
+
 void onFrontendEvent(enum obs_frontend_event event, void *)
 {
 	switch (event) {
@@ -72,6 +98,15 @@ void onFrontendEvent(enum obs_frontend_event event, void *)
 		frontendExited = true;
 		if (dock)
 			dock->prepareShutdown();
+		stormclip::httpShutdown();
+		if (saveCallbackRegistered) {
+			obs_frontend_remove_save_callback(onSave, nullptr);
+			saveCallbackRegistered = false;
+		}
+		if (clipHotkeyId != OBS_INVALID_HOTKEY_ID) {
+			obs_hotkey_unregister(clipHotkeyId);
+			clipHotkeyId = OBS_INVALID_HOTKEY_ID;
+		}
 		if (callbackRegistered) {
 			obs_frontend_remove_event_callback(onFrontendEvent, nullptr);
 			callbackRegistered = false;
@@ -96,9 +131,14 @@ void onFrontendEvent(enum obs_frontend_event event, void *)
 		// After OBS has finished what it is doing: some of these arrive in the middle of a profile switch.
 		if (dock)
 			QMetaObject::invokeMethod(dock, "refresh", Qt::QueuedConnection);
+		if (event == OBS_FRONTEND_EVENT_STREAMING_STARTED || event == OBS_FRONTEND_EVENT_STREAMING_STOPPED) {
+			if (dock)
+				QMetaObject::invokeMethod(dock, "syncCloud", Qt::QueuedConnection);
+		}
 		if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING && dock) {
 			const bool selfTest = stormclip::isSelfTestArmed();
 			showOnce(selfTest);
+			QMetaObject::invokeMethod(dock, "loadAccount", Qt::QueuedConnection);
 			if (selfTest)
 				QMetaObject::invokeMethod(dock, "selfTest", Qt::QueuedConnection);
 		}
@@ -124,6 +164,10 @@ bool obs_module_load(void)
 {
 	frontendExited = false;
 	callbackRegistered = false;
+	saveCallbackRegistered = false;
+	clipHotkeyId = OBS_INVALID_HOTKEY_ID;
+	stormclip::httpInit();
+
 	auto *window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
 	if (!window) {
 		obs_log(LOG_WARNING, "no main window: the dock was not added");
@@ -135,6 +179,10 @@ bool obs_module_load(void)
 		delete dock;
 		return true;
 	}
+	clipHotkeyId = obs_hotkey_register_frontend(kClipHotkeyName, obs_module_text("Hotkey.ClipLastMinute"),
+						    onClipHotkey, nullptr);
+	obs_frontend_add_save_callback(onSave, nullptr);
+	saveCallbackRegistered = true;
 	obs_frontend_add_event_callback(onFrontendEvent, nullptr);
 	callbackRegistered = true;
 	obs_log(LOG_INFO, "loaded (version %s)", PLUGIN_VERSION);
@@ -145,14 +193,23 @@ void obs_module_unload(void)
 {
 	// On a normal OBS shutdown, OBS_FRONTEND_EVENT_EXIT already ran before OBS tore down the frontend API.
 	if (!frontendExited) {
+		if (dock)
+			dock->prepareShutdown();
+		stormclip::httpShutdown();
+		if (saveCallbackRegistered) {
+			obs_frontend_remove_save_callback(onSave, nullptr);
+			saveCallbackRegistered = false;
+		}
+		if (clipHotkeyId != OBS_INVALID_HOTKEY_ID) {
+			obs_hotkey_unregister(clipHotkeyId);
+			clipHotkeyId = OBS_INVALID_HOTKEY_ID;
+		}
 		if (callbackRegistered) {
 			obs_frontend_remove_event_callback(onFrontendEvent, nullptr);
 			callbackRegistered = false;
 		}
-		if (dock) {
-			dock->prepareShutdown();
+		if (dock)
 			obs_frontend_remove_dock(kDockId);
-		}
 	}
 	obs_log(LOG_INFO, "unloaded");
 }
