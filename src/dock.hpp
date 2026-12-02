@@ -64,7 +64,7 @@ public slots:
 	void loadAccount();
 	/** Refresh StormClip Restream and live recording state from the API. */
 	void syncCloud();
-	/** Trigger a live clip of the last N minutes (called from both the dock button and the OBS hotkey). */
+	/** Trigger a 1-minute live clip (bound to the "StormClip: Clip Last Minute" OBS hotkey). */
 	void clipLastMinute();
 	/**
 	 * Press the preset button once and write what happened to OBS's log. Run with STORMCLIP_SELFTEST armed
@@ -88,11 +88,15 @@ private:
 	void updateClipUi();
 	void updatePollInterval();
 	void setClipMinutes(int minutes);
+	void triggerClip(int minutes);
+	void resetAccountSession(const QString &accountMessage);
 	void fetchLiveRecordings();
 	std::string apiBaseUrl() const;
 
 	std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 	uint64_t generation_ = 0;
+	uint64_t restreamSeq_ = 0;
+	uint64_t liveSeq_ = 0;
 
 	// Header
 	QLabel *headerBadge_ = nullptr;
