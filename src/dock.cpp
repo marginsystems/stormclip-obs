@@ -586,6 +586,9 @@ void Dock::refresh()
 		button_->setVisible(true);
 		button_->setEnabled(false);
 		updateHeaderBadge();
+		updateRestreamUi();
+		updateClipUi();
+		updatePollInterval();
 		return;
 	}
 
@@ -610,6 +613,7 @@ void Dock::refresh()
 
 	updateHeaderBadge();
 	updateRestreamUi();
+	updateClipUi();
 	updatePollInterval();
 }
 
@@ -1345,12 +1349,8 @@ void Dock::triggerClip(int minutes)
 					if (auto recs = parseLiveRecordings(resp.body)) {
 						auto picked = pickActiveRecording(*recs);
 						if (self->liveSeq_ != seq) {
-							if (self->activeRecording_.has_value()) {
-								sendClip(self->activeRecording_->id);
-								return;
-							}
 							self->clipping_ = false;
-							self->clipNote_->setText(tr_("Dock.ClipNoRecording"));
+							self->clipNote_->setText(QString());
 							self->updateClipUi();
 							return;
 						}
