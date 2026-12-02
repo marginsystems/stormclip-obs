@@ -651,10 +651,15 @@ bool isValidRtmpUrl(const std::string &url)
 		if (std::isspace(c) || c < 0x20 || c == '"' || c == '\'' || c == '\\')
 			return false;
 	}
-	const size_t slash = url.find('/', schemeEnd);
-	if (slash == std::string::npos || slash == schemeEnd)
+	const size_t delim = url.find_first_of("/?#", schemeEnd);
+	if (delim == std::string::npos || delim == schemeEnd || url[delim] != '/')
 		return false;
-	return slash + 1 < url.size();
+	const std::string authority = url.substr(schemeEnd, delim - schemeEnd);
+	if (authority.empty() || authority.find('@') != std::string::npos)
+		return false;
+	const size_t pathEnd = url.find_first_of("?#", delim + 1);
+	const size_t pathLen = (pathEnd == std::string::npos ? url.size() : pathEnd) - (delim + 1);
+	return pathLen > 0;
 }
 
 std::string normalizeRtmpUrl(const std::string &url)

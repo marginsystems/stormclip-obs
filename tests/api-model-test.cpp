@@ -162,6 +162,8 @@ void testServiceMatchingAndValidation()
 	check(!stormclip::isValidRtmpUrl("rtmp://ny.stormclip.live"), "rejects rtmp without path");
 	check(!stormclip::isValidRtmpUrl("rtmp://ny.stormclip.live/live bad"), "rejects whitespace in url");
 	check(!stormclip::isValidRtmpUrl(" rtmp://ny.stormclip.live/live "), "rejects padded rtmp url");
+	check(!stormclip::isValidRtmpUrl("rtmp://?token=/live"), "rejects query slash without host/path");
+	check(!stormclip::isValidRtmpUrl("rtmp://ny.stormclip.live/?a=1"), "rejects empty path before query");
 
 	check(stormclip::normalizeRtmpUrl("  RTMP://NY.StormClip.Live/live/ ") == "rtmp://ny.stormclip.live/live",
 	      "normalizes scheme, host, and trailing slash");
