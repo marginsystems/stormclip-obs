@@ -1096,12 +1096,15 @@ void Dock::fetchLiveRecordings()
 									  : tr_("Dock.DisconnectFailed"));
 					return;
 				}
-				if (resp.status == 200) {
+				if (resp.error.empty() && resp.status == 200) {
 					if (auto recs = parseLiveRecordings(resp.body)) {
 						self->activeRecording_ = pickActiveRecording(*recs);
 						self->updateClipUi();
+						return;
 					}
 				}
+				self->activeRecording_.reset();
+				self->updateClipUi();
 			},
 			Qt::QueuedConnection);
 	});
@@ -1332,6 +1335,18 @@ void Dock::triggerClip(int minutes)
 			[self, alive, gen, seq, sendClip, resp = std::move(resp)]() {
 				if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen)
 					return;
+				if (resp.status == 401 || resp.status == 403) {
+					const bool cleared = clearApiKey();
+					self->resetAccountSession(cleared ? tr_("Dock.AuthFailed")
+									  : tr_("Dock.DisconnectFailed"));
+					return;
+				}
+				if (self->liveSeq_ != seq) {
+					self->clipping_ = false;
+					self->clipNote_->setText(QString());
+					self->updateClipUi();
+					return;
+				}
 				if (!resp.error.empty()) {
 					self->clipping_ = false;
 					self->clipNote_->setText(
@@ -1339,21 +1354,9 @@ void Dock::triggerClip(int minutes)
 					self->updateClipUi();
 					return;
 				}
-				if (resp.status == 401 || resp.status == 403) {
-					const bool cleared = clearApiKey();
-					self->resetAccountSession(cleared ? tr_("Dock.AuthFailed")
-									  : tr_("Dock.DisconnectFailed"));
-					return;
-				}
 				if (resp.status == 200) {
 					if (auto recs = parseLiveRecordings(resp.body)) {
 						auto picked = pickActiveRecording(*recs);
-						if (self->liveSeq_ != seq) {
-							self->clipping_ = false;
-							self->clipNote_->setText(QString());
-							self->updateClipUi();
-							return;
-						}
 						self->activeRecording_ = picked;
 						if (picked.has_value()) {
 							sendClip(picked->id);
