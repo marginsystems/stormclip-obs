@@ -18,29 +18,39 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "dock.hpp"
 
+#include "http.hpp"
+#include "secrets.hpp"
 #include "setup.hpp"
 #include "swap-label.hpp"
 
+#include <obs-frontend-api.h>
 #include <obs-module.h>
 #include <obs.hpp>
 #include <plugin-support.h>
 
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
 #include <QDockWidget>
 #include <QFileInfo>
-#include <QTimer>
+#include <QHBoxLayout>
+#include <QScrollArea>
+#include <QStyle>
 #include <QUrl>
 #include <QVBoxLayout>
 
 #include <memory>
+#include <utility>
 
 namespace stormclip {
 
 namespace {
 
+const char *const kDefaultApiBase = "https://stormclip.live";
 const char *const kDashboard = "https://stormclip.live/dashboard";
 const char *const kSelfTestSentinel = ".stormclip-selftest";
+constexpr int kPollLiveMs = 10000;
+constexpr int kPollIdleMs = 45000;
 
 QString tr_(const char *key)
 {
@@ -51,6 +61,36 @@ struct ScopeReset {
 	bool &flag;
 	~ScopeReset() { flag = false; }
 };
+
+void setBadgeState(QLabel *badge, const QString &text, const char *state)
+{
+	if (!badge)
+		return;
+	badge->setText(text);
+	badge->setProperty("state", QString::fromLatin1(state));
+	badge->style()->unpolish(badge);
+	badge->style()->polish(badge);
+}
+
+QFrame *makeCard(QWidget *parent, QVBoxLayout **outLayout)
+{
+	auto *card = new QFrame(parent);
+	card->setObjectName(QStringLiteral("scCard"));
+	card->setFrameShape(QFrame::NoFrame);
+	auto *layout = new QVBoxLayout(card);
+	layout->setContentsMargins(12, 10, 12, 10);
+	layout->setSpacing(8);
+	if (outLayout)
+		*outLayout = layout;
+	return card;
+}
+
+QLabel *makeSectionHeader(const QString &text, QWidget *parent)
+{
+	auto *label = new QLabel(text, parent);
+	label->setObjectName(QStringLiteral("scSection"));
+	return label;
+}
 
 } // namespace
 
@@ -64,38 +104,467 @@ bool isSelfTestArmed()
 
 Dock::Dock(QWidget *parent) : QWidget(parent)
 {
-	auto *layout = new QVBoxLayout(this);
-	layout->setContentsMargins(12, 12, 12, 12);
-	layout->setSpacing(8);
+	setObjectName(QStringLiteral("stormclipDock"));
+	applyStyle();
 
-	status_ = new SwapLabel(this);
-	detail_ = new SwapLabel(this);
+	auto *outer = new QVBoxLayout(this);
+	outer->setContentsMargins(0, 0, 0, 0);
+	outer->setSpacing(0);
+
+	// Header bar
+	auto *header = new QWidget(this);
+	header->setObjectName(QStringLiteral("scHeader"));
+	auto *headerLayout = new QHBoxLayout(header);
+	headerLayout->setContentsMargins(12, 10, 12, 8);
+	headerLayout->setSpacing(6);
+
+	auto *brand = new QLabel(tr_("Dock.Title"), header);
+	brand->setObjectName(QStringLiteral("scBrand"));
+	auto *ver = new QLabel(QStringLiteral("v%1").arg(QString::fromUtf8(PLUGIN_VERSION)), header);
+	ver->setObjectName(QStringLiteral("scVersion"));
+
+	headerBadge_ = new QLabel(tr_("Dock.BadgeSetup"), header);
+	headerBadge_->setObjectName(QStringLiteral("scBadge"));
+
+	refreshBtn_ = new QPushButton(QStringLiteral("\u21BB"), header);
+	refreshBtn_->setObjectName(QStringLiteral("scIconBtn"));
+	refreshBtn_->setToolTip(tr_("Dock.RefreshTooltip"));
+	refreshBtn_->setFixedSize(24, 24);
+	refreshBtn_->setVisible(false);
+
+	headerLayout->addWidget(brand);
+	headerLayout->addWidget(ver);
+	headerLayout->addStretch(1);
+	headerLayout->addWidget(headerBadge_);
+	headerLayout->addWidget(refreshBtn_);
+	outer->addWidget(header);
+
+	// Scrollable body
+	auto *scroll = new QScrollArea(this);
+	scroll->setObjectName(QStringLiteral("scScroll"));
+	scroll->setFrameShape(QFrame::NoFrame);
+	scroll->setWidgetResizable(true);
+	scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+
+	auto *content = new QWidget(scroll);
+	content->setObjectName(QStringLiteral("scContent"));
+	auto *body = new QVBoxLayout(content);
+	body->setContentsMargins(10, 4, 10, 8);
+	body->setSpacing(10);
+
+	// Card 1: Stream Preset
+	QVBoxLayout *presetLayout = nullptr;
+	auto *presetCard = makeCard(content, &presetLayout);
+
+	auto *presetHeader = new QHBoxLayout();
+	presetHeader->setSpacing(6);
+	presetHeader->addWidget(makeSectionHeader(tr_("Dock.SectionPreset"), presetCard));
+	presetHeader->addStretch(1);
+	presetBadge_ = new QLabel(tr_("Dock.BadgeSetup"), presetCard);
+	presetBadge_->setObjectName(QStringLiteral("scBadge"));
+	presetHeader->addWidget(presetBadge_);
+	presetLayout->addLayout(presetHeader);
+
+	status_ = new SwapLabel(presetCard);
+	detail_ = new SwapLabel(presetCard);
 	detail_->setSecondary(true);
-	button_ = new QPushButton(tr_("Dock.Apply"), this);
-	note_ = new SwapLabel(this);
+	button_ = new QPushButton(tr_("Dock.Apply"), presetCard);
+	button_->setObjectName(QStringLiteral("scPrimaryBtn"));
+	note_ = new SwapLabel(presetCard);
 	note_->setSecondary(true);
-	// A button in OBS's own look, like every other control of its docks; a link would be drawn in Qt's blue.
-	auto *open = new QPushButton(tr_("Dock.Open"), this);
 
-	layout->addWidget(status_);
-	layout->addWidget(detail_);
-	layout->addWidget(button_);
-	layout->addWidget(note_);
-	layout->addStretch(1);
-	layout->addWidget(open);
+	presetLayout->addWidget(status_);
+	presetLayout->addWidget(detail_);
+	presetLayout->addWidget(button_);
+	presetLayout->addWidget(note_);
+	body->addWidget(presetCard);
+
+	// Card 2: StormClip Account & Restream
+	QVBoxLayout *accountLayout = nullptr;
+	auto *accountCard = makeCard(content, &accountLayout);
+
+	auto *accountHeader = new QHBoxLayout();
+	accountHeader->setSpacing(6);
+	accountHeader->addWidget(makeSectionHeader(tr_("Dock.SectionAccount"), accountCard));
+	accountHeader->addStretch(1);
+	disconnectBtn_ = new QPushButton(tr_("Dock.Disconnect"), accountCard);
+	disconnectBtn_->setObjectName(QStringLiteral("scLinkBtn"));
+	disconnectBtn_->setVisible(false);
+	accountHeader->addWidget(disconnectBtn_);
+	accountLayout->addLayout(accountHeader);
+
+	// Signed-out pane
+	connectPane_ = new QWidget(accountCard);
+	auto *connectLayout = new QVBoxLayout(connectPane_);
+	connectLayout->setContentsMargins(0, 0, 0, 0);
+	connectLayout->setSpacing(8);
+
+	auto *connectHint = new QLabel(tr_("Dock.ConnectHint"), connectPane_);
+	connectHint->setObjectName(QStringLiteral("scMuted"));
+	connectHint->setWordWrap(true);
+
+	apiKeyInput_ = new QLineEdit(connectPane_);
+	apiKeyInput_->setObjectName(QStringLiteral("scInput"));
+	apiKeyInput_->setEchoMode(QLineEdit::Password);
+	apiKeyInput_->setPlaceholderText(tr_("Dock.ApiKeyPlaceholder"));
+
+	auto *connectActions = new QHBoxLayout();
+	connectActions->setSpacing(6);
+	connectBtn_ = new QPushButton(tr_("Dock.Connect"), connectPane_);
+	connectBtn_->setObjectName(QStringLiteral("scPrimaryBtn"));
+	auto *getKeyBtn = new QPushButton(tr_("Dock.GetKey"), connectPane_);
+	getKeyBtn->setObjectName(QStringLiteral("scSecondaryBtn"));
+	connectActions->addWidget(connectBtn_, 1);
+	connectActions->addWidget(getKeyBtn);
+
+	connectLayout->addWidget(connectHint);
+	connectLayout->addWidget(apiKeyInput_);
+	connectLayout->addLayout(connectActions);
+	accountLayout->addWidget(connectPane_);
+
+	// Signed-in pane
+	connectedPane_ = new QWidget(accountCard);
+	connectedPane_->setVisible(false);
+	auto *connectedLayout = new QVBoxLayout(connectedPane_);
+	connectedLayout->setContentsMargins(0, 0, 0, 0);
+	connectedLayout->setSpacing(8);
+
+	restreamStatus_ = new SwapLabel(connectedPane_);
+	connectedLayout->addWidget(restreamStatus_);
+
+	targetsRow_ = new QWidget(connectedPane_);
+	targetsLayout_ = new QHBoxLayout(targetsRow_);
+	targetsLayout_->setContentsMargins(0, 0, 0, 0);
+	targetsLayout_->setSpacing(6);
+	targetsRow_->setVisible(false);
+	connectedLayout->addWidget(targetsRow_);
+
+	restreamControls_ = new QWidget(connectedPane_);
+	auto *rcLayout = new QVBoxLayout(restreamControls_);
+	rcLayout->setContentsMargins(0, 0, 0, 0);
+	rcLayout->setSpacing(6);
+
+	serverCombo_ = new QComboBox(restreamControls_);
+	serverCombo_->setObjectName(QStringLiteral("scCombo"));
+	linkedLabel_ = new QLabel(restreamControls_);
+	linkedLabel_->setObjectName(QStringLiteral("scLinked"));
+	linkedLabel_->setWordWrap(true);
+	linkedLabel_->setVisible(false);
+	linkRestreamBtn_ = new QPushButton(tr_("Dock.RestreamLink"), restreamControls_);
+	linkRestreamBtn_->setObjectName(QStringLiteral("scSecondaryBtn"));
+
+	rcLayout->addWidget(serverCombo_);
+	rcLayout->addWidget(linkedLabel_);
+	rcLayout->addWidget(linkRestreamBtn_);
+	connectedLayout->addWidget(restreamControls_);
+
+	titleRow_ = new QWidget(connectedPane_);
+	auto *titleLayout = new QHBoxLayout(titleRow_);
+	titleLayout->setContentsMargins(0, 0, 0, 0);
+	titleLayout->setSpacing(6);
+	titleInput_ = new QLineEdit(titleRow_);
+	titleInput_->setObjectName(QStringLiteral("scInput"));
+	titleInput_->setPlaceholderText(tr_("Dock.TitlePlaceholder"));
+	setTitleBtn_ = new QPushButton(tr_("Dock.SetTitle"), titleRow_);
+	setTitleBtn_->setObjectName(QStringLiteral("scSecondaryBtn"));
+	titleLayout->addWidget(titleInput_, 1);
+	titleLayout->addWidget(setTitleBtn_);
+	connectedLayout->addWidget(titleRow_);
+
+	accountLayout->addWidget(connectedPane_);
+
+	accountNote_ = new SwapLabel(accountCard);
+	accountNote_->setSecondary(true);
+	accountLayout->addWidget(accountNote_);
+	body->addWidget(accountCard);
+
+	// Card 3: Live Clip (shown when connected)
+	QVBoxLayout *clipLayout = nullptr;
+	clipCard_ = makeCard(content, &clipLayout);
+	clipCard_->setVisible(false);
+
+	auto *clipHeader = new QHBoxLayout();
+	clipHeader->setSpacing(4);
+	clipHeader->addWidget(makeSectionHeader(tr_("Dock.SectionClip"), clipCard_));
+	clipHeader->addStretch(1);
+
+	auto makeDurBtn = [&](const QString &label, int minutes) {
+		auto *b = new QPushButton(label, clipCard_);
+		b->setObjectName(QStringLiteral("scPillBtn"));
+		b->setCheckable(true);
+		connect(b, &QPushButton::clicked, this, [this, minutes]() { setClipMinutes(minutes); });
+		return b;
+	};
+	clipMin1Btn_ = makeDurBtn(QStringLiteral("1m"), 1);
+	clipMin2Btn_ = makeDurBtn(QStringLiteral("2m"), 2);
+	clipMin5Btn_ = makeDurBtn(QStringLiteral("5m"), 5);
+	clipHeader->addWidget(clipMin1Btn_);
+	clipHeader->addWidget(clipMin2Btn_);
+	clipHeader->addWidget(clipMin5Btn_);
+	clipLayout->addLayout(clipHeader);
+
+	clipBtn_ = new QPushButton(tr_("Dock.ClipNow").arg(1), clipCard_);
+	clipBtn_->setObjectName(QStringLiteral("scClipBtn"));
+	clipNote_ = new SwapLabel(clipCard_);
+	clipNote_->setSecondary(true);
+	auto *hotkeyHint = new QLabel(tr_("Dock.HotkeyHint"), clipCard_);
+	hotkeyHint->setObjectName(QStringLiteral("scHint"));
+	hotkeyHint->setWordWrap(true);
+
+	clipLayout->addWidget(clipBtn_);
+	clipLayout->addWidget(clipNote_);
+	clipLayout->addWidget(hotkeyHint);
+	body->addWidget(clipCard_);
+
+	body->addStretch(1);
+	scroll->setWidget(content);
+	outer->addWidget(scroll, 1);
+
+	// Footer
+	auto *footer = new QWidget(this);
+	auto *footerLayout = new QHBoxLayout(footer);
+	footerLayout->setContentsMargins(10, 6, 10, 10);
+	footerLayout->setSpacing(6);
+	auto *open = new QPushButton(tr_("Dock.Open"), footer);
+	open->setObjectName(QStringLiteral("scFooterBtn"));
+	footerLayout->addWidget(open);
+	outer->addWidget(footer);
+
+	pollTimer_ = new QTimer(this);
+	connect(pollTimer_, &QTimer::timeout, this, &Dock::syncCloud);
 
 	connect(button_, &QPushButton::clicked, this, &Dock::apply);
+	connect(refreshBtn_, &QPushButton::clicked, this, &Dock::syncCloud);
+	connect(connectBtn_, &QPushButton::clicked, this, &Dock::connectAccount);
+	connect(apiKeyInput_, &QLineEdit::returnPressed, this, &Dock::connectAccount);
+	connect(disconnectBtn_, &QPushButton::clicked, this, &Dock::disconnectAccount);
+	connect(linkRestreamBtn_, &QPushButton::clicked, this, &Dock::linkRestream);
+	connect(serverCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+		&Dock::onServerSelectionChanged);
+	connect(setTitleBtn_, &QPushButton::clicked, this, &Dock::saveStreamTitle);
+	connect(titleInput_, &QLineEdit::returnPressed, this, &Dock::saveStreamTitle);
+	connect(titleInput_, &QLineEdit::textEdited, this, [this]() { titleEdited_ = true; });
+	connect(clipBtn_, &QPushButton::clicked, this, &Dock::clipLastMinute);
+	connect(getKeyBtn, &QPushButton::clicked, this,
+		[]() { QDesktopServices::openUrl(QUrl(QString::fromUtf8(kDashboard))); });
 	connect(open, &QPushButton::clicked, this,
 		[]() { QDesktopServices::openUrl(QUrl(QString::fromUtf8(kDashboard))); });
+
+	setClipMinutes(1);
+}
+
+Dock::~Dock()
+{
+	alive_->store(false);
+	std::fill(apiKey_.begin(), apiKey_.end(), '\0');
+	apiKey_.clear();
+}
+
+void Dock::applyStyle()
+{
+	setStyleSheet(QStringLiteral(R"(
+#stormclipDock #scScroll, #stormclipDock #scContent {
+	background: transparent;
+}
+#stormclipDock #scBrand {
+	font-size: 14px;
+	font-weight: 700;
+	letter-spacing: 0.2px;
+}
+#stormclipDock #scVersion {
+	font-size: 11px;
+	opacity: 0.55;
+}
+#stormclipDock #scCard {
+	background-color: rgba(128, 128, 128, 0.08);
+	border: 1px solid rgba(128, 128, 128, 0.18);
+	border-radius: 8px;
+}
+#stormclipDock #scSection {
+	font-size: 10px;
+	font-weight: 700;
+	letter-spacing: 0.8px;
+	color: rgba(180, 188, 200, 0.85);
+}
+#stormclipDock #scMuted {
+	font-size: 12px;
+	color: rgba(180, 188, 200, 0.85);
+}
+#stormclipDock #scHint {
+	font-size: 11px;
+	color: rgba(160, 168, 180, 0.72);
+}
+#stormclipDock #scLinked {
+	font-size: 12px;
+	font-weight: 600;
+	color: #34d399;
+}
+#stormclipDock #scBadge {
+	font-size: 10px;
+	font-weight: 700;
+	letter-spacing: 0.5px;
+	padding: 2px 7px;
+	border-radius: 9px;
+	background-color: rgba(128, 128, 128, 0.2);
+	color: #cbd5e1;
+}
+#stormclipDock #scBadge[state="ready"] {
+	background-color: rgba(34, 197, 94, 0.18);
+	color: #4ade80;
+	border: 1px solid rgba(34, 197, 94, 0.35);
+}
+#stormclipDock #scBadge[state="live"] {
+	background-color: rgba(239, 68, 68, 0.22);
+	color: #f87171;
+	border: 1px solid rgba(239, 68, 68, 0.45);
+}
+#stormclipDock #scBadge[state="setup"] {
+	background-color: rgba(245, 158, 11, 0.18);
+	color: #fbbf24;
+	border: 1px solid rgba(245, 158, 11, 0.35);
+}
+#stormclipDock #scBadge[state="error"] {
+	background-color: rgba(239, 68, 68, 0.18);
+	color: #f87171;
+	border: 1px solid rgba(239, 68, 68, 0.35);
+}
+#stormclipDock #scPrimaryBtn {
+	background-color: #2563eb;
+	color: #ffffff;
+	border: none;
+	border-radius: 6px;
+	padding: 7px 12px;
+	font-weight: 600;
+}
+#stormclipDock #scPrimaryBtn:hover {
+	background-color: #3b82f6;
+}
+#stormclipDock #scPrimaryBtn:pressed {
+	background-color: #1d4ed8;
+}
+#stormclipDock #scPrimaryBtn:disabled {
+	background-color: rgba(128, 128, 128, 0.22);
+	color: rgba(200, 205, 215, 0.5);
+}
+#stormclipDock #scClipBtn {
+	background-color: #e11d48;
+	color: #ffffff;
+	border: none;
+	border-radius: 6px;
+	padding: 9px 12px;
+	font-weight: 700;
+}
+#stormclipDock #scClipBtn:hover {
+	background-color: #f43f5e;
+}
+#stormclipDock #scClipBtn:pressed {
+	background-color: #be123c;
+}
+#stormclipDock #scClipBtn:disabled {
+	background-color: rgba(128, 128, 128, 0.2);
+	color: rgba(200, 205, 215, 0.48);
+}
+#stormclipDock #scSecondaryBtn, #stormclipDock #scFooterBtn {
+	background-color: rgba(128, 128, 128, 0.16);
+	border: 1px solid rgba(128, 128, 128, 0.24);
+	border-radius: 6px;
+	padding: 6px 10px;
+	font-weight: 500;
+}
+#stormclipDock #scSecondaryBtn:hover, #stormclipDock #scFooterBtn:hover {
+	background-color: rgba(128, 128, 128, 0.26);
+}
+#stormclipDock #scIconBtn {
+	background-color: rgba(128, 128, 128, 0.14);
+	border: 1px solid rgba(128, 128, 128, 0.22);
+	border-radius: 6px;
+	font-size: 13px;
+	padding: 0;
+}
+#stormclipDock #scIconBtn:hover {
+	background-color: rgba(128, 128, 128, 0.28);
+}
+#stormclipDock #scLinkBtn {
+	background: transparent;
+	border: none;
+	color: rgba(180, 188, 200, 0.78);
+	font-size: 11px;
+	padding: 2px 4px;
+}
+#stormclipDock #scLinkBtn:hover {
+	color: #f87171;
+}
+#stormclipDock #scPillBtn {
+	background-color: rgba(128, 128, 128, 0.14);
+	border: 1px solid rgba(128, 128, 128, 0.22);
+	border-radius: 5px;
+	font-size: 11px;
+	font-weight: 600;
+	padding: 2px 7px;
+}
+#stormclipDock #scPillBtn:checked {
+	background-color: rgba(225, 29, 72, 0.24);
+	border-color: rgba(244, 63, 94, 0.55);
+	color: #fda4af;
+}
+#stormclipDock #scInput, #stormclipDock #scCombo {
+	background-color: rgba(0, 0, 0, 0.22);
+	border: 1px solid rgba(128, 128, 128, 0.26);
+	border-radius: 6px;
+	padding: 5px 8px;
+}
+#stormclipDock #scTargetChip {
+	font-size: 11px;
+	font-weight: 600;
+	padding: 3px 8px;
+	border-radius: 10px;
+	background-color: rgba(128, 128, 128, 0.14);
+	border: 1px solid rgba(128, 128, 128, 0.22);
+	color: rgba(180, 188, 200, 0.75);
+}
+#stormclipDock #scTargetChip[state="live"] {
+	background-color: rgba(34, 197, 94, 0.16);
+	border-color: rgba(34, 197, 94, 0.4);
+	color: #4ade80;
+}
+#stormclipDock #scTargetChip[state="on"] {
+	background-color: rgba(59, 130, 246, 0.16);
+	border-color: rgba(59, 130, 246, 0.38);
+	color: #93c5fd;
+}
+#stormclipDock #scTargetChip[state="error"] {
+	background-color: rgba(239, 68, 68, 0.18);
+	border-color: rgba(239, 68, 68, 0.45);
+	color: #fca5a5;
+}
+)"));
 }
 
 void Dock::prepareShutdown()
 {
 	shuttingDown_ = true;
+	alive_->store(false);
+	if (pollTimer_)
+		pollTimer_->stop();
 	if (selfTestTimer_)
 		selfTestTimer_->stop();
 	if (button_)
 		button_->setEnabled(false);
+	if (connectBtn_)
+		connectBtn_->setEnabled(false);
+	if (linkRestreamBtn_)
+		linkRestreamBtn_->setEnabled(false);
+	if (clipBtn_)
+		clipBtn_->setEnabled(false);
+}
+
+std::string Dock::apiBaseUrl() const
+{
+	const QString overrideUrl = qEnvironmentVariable("STORMCLIP_API_BASE").trimmed();
+	std::string base = overrideUrl.isEmpty() ? std::string(kDefaultApiBase) : overrideUrl.toStdString();
+	while (base.size() > 1 && base.back() == '/')
+		base.pop_back();
+	return base;
 }
 
 void Dock::refresh()
@@ -113,21 +582,713 @@ void Dock::refresh()
 	if (current.encoder.id.empty()) {
 		status_->setText(tr_("Dock.NoEncoder"));
 		detail_->setText(QString());
+		setBadgeState(presetBadge_, tr_("Dock.BadgeSetup"), "error");
+		button_->setVisible(true);
 		button_->setEnabled(false);
+		updateHeaderBadge();
 		return;
 	}
+
 	const bool activeMatch = current.matches && !pendingRestart_;
 	status_->setText(tr_(activeMatch ? "Dock.Matches" : "Dock.Differs"));
-	detail_->setText(tr_("Dock.Preset")
-				 .arg(preset.maxHeight)
-				 .arg(preset.videoKbps)
-				 .arg(preset.keyframeSec)
-				 .arg(tr_(current.encoder.hardware ? "Dock.Hardware" : "Dock.Software")));
+	const QString encoderLabel = current.encoder.label.empty()
+					     ? tr_(current.encoder.hardware ? "Dock.Hardware" : "Dock.Software")
+					     : QString::fromStdString(current.encoder.label);
+	detail_->setText(
+		tr_("Dock.Preset").arg(preset.maxHeight).arg(preset.videoKbps).arg(preset.keyframeSec).arg(encoderLabel));
+
+	setBadgeState(presetBadge_, tr_(activeMatch ? "Dock.BadgeReady" : "Dock.BadgeSetup"),
+		      activeMatch ? "ready" : "setup");
+	// Collapse the Apply CTA once the active profile already matches (keeps the dock clean during streams).
+	button_->setVisible(!activeMatch);
 	button_->setEnabled(!current.busy);
+
 	if (current.busy)
 		note_->setText(tr_("Dock.Busy"));
 	else if (note_->text() == tr_("Dock.Busy"))
 		note_->setText(QString());
+
+	updateHeaderBadge();
+	updateRestreamUi();
+	updatePollInterval();
+}
+
+void Dock::updateHeaderBadge()
+{
+	const bool obsStreaming = !shuttingDown_ && obs_frontend_streaming_active();
+	if (obsStreaming || (restreamView_ && restreamView_->live)) {
+		headerBadge_->setVisible(true);
+		setBadgeState(headerBadge_, tr_("Dock.BadgeLive"), "live");
+		return;
+	}
+	if (!apiKey_.empty()) {
+		headerBadge_->setVisible(true);
+		setBadgeState(headerBadge_, tr_("Dock.BadgeConnected"), "ready");
+		return;
+	}
+	headerBadge_->setVisible(false);
+}
+
+void Dock::updatePollInterval()
+{
+	if (!pollTimer_ || shuttingDown_)
+		return;
+	if (apiKey_.empty()) {
+		pollTimer_->stop();
+		return;
+	}
+	const bool liveNow = obs_frontend_streaming_active() || (restreamView_ && restreamView_->live);
+	const int targetMs = liveNow ? kPollLiveMs : kPollIdleMs;
+	if (!pollTimer_->isActive() || pollTimer_->interval() != targetMs)
+		pollTimer_->start(targetMs);
+}
+
+void Dock::loadAccount()
+{
+	if (shuttingDown_)
+		return;
+	// Keep isolated self-tests strictly offline and away from the developer's OS keychain unless overridden.
+	if (isSelfTestArmed() && qEnvironmentVariable("STORMCLIP_API_BASE").isEmpty()) {
+		updateAccountUi();
+		return;
+	}
+	apiKey_ = loadApiKey();
+	updateAccountUi();
+	if (!apiKey_.empty())
+		syncCloud();
+}
+
+void Dock::updateAccountUi()
+{
+	const bool signedIn = !apiKey_.empty();
+	connectPane_->setVisible(!signedIn);
+	connectedPane_->setVisible(signedIn);
+	disconnectBtn_->setVisible(signedIn);
+	refreshBtn_->setVisible(signedIn);
+	clipCard_->setVisible(signedIn);
+	connectBtn_->setEnabled(!connecting_);
+	connectBtn_->setText(tr_(connecting_ ? "Dock.Connecting" : "Dock.Connect"));
+	updateRestreamUi();
+	updateClipUi();
+	updatePollInterval();
+}
+
+void Dock::updateRestreamUi()
+{
+	if (apiKey_.empty())
+		return;
+
+	if (!restreamView_) {
+		restreamStatus_->setText(tr_("Dock.Connecting"));
+		targetsRow_->setVisible(false);
+		restreamControls_->setVisible(false);
+		titleRow_->setVisible(false);
+		return;
+	}
+
+	const RestreamView &view = *restreamView_;
+	if (view.locked) {
+		restreamStatus_->setText(tr_("Dock.RestreamLocked"));
+		targetsRow_->setVisible(false);
+		restreamControls_->setVisible(false);
+		titleRow_->setVisible(false);
+		return;
+	}
+
+	if (!view.error.empty()) {
+		restreamStatus_->setText(QString::fromStdString(view.error));
+	} else if (view.live) {
+		restreamStatus_->setText(view.kbps > 0 ? tr_("Dock.RestreamLive").arg(view.kbps)
+						       : tr_("Dock.RestreamLiveSimple"));
+	} else if (view.relay) {
+		restreamStatus_->setText(tr_("Dock.RestreamReady"));
+	} else {
+		restreamStatus_->setText(tr_("Dock.RestreamOffline"));
+	}
+
+	// Rebuild compact destination chips (Twitch, Kick, YouTube)
+	while (QLayoutItem *item = targetsLayout_->takeAt(0)) {
+		delete item->widget();
+		delete item;
+	}
+	int chipCount = 0;
+	for (const auto &target : view.targets) {
+		auto *chip = new QLabel(targetsRow_);
+		chip->setObjectName(QStringLiteral("scTargetChip"));
+		const QString label = QString::fromStdString(target.name.empty() ? target.platform : target.name);
+		const char *chipState = "off";
+		QString dot = QStringLiteral("\u25CB"); // hollow dot
+		if (target.status == "live") {
+			chipState = "live";
+			dot = QStringLiteral("\u25CF");
+		} else if (target.status == "error" || !target.error.empty()) {
+			chipState = "error";
+			dot = QStringLiteral("\u25CF");
+		} else if (target.saved && target.on) {
+			chipState = "on";
+			dot = QStringLiteral("\u25CF");
+		}
+		chip->setText(QStringLiteral("%1 %2").arg(dot, label));
+		chip->setProperty("state", QString::fromLatin1(chipState));
+		if (!target.error.empty())
+			chip->setToolTip(QString::fromStdString(target.error));
+		else if (!target.channelName.empty())
+			chip->setToolTip(QString::fromStdString(target.channelName));
+		targetsLayout_->addWidget(chip);
+		++chipCount;
+	}
+	targetsLayout_->addStretch(1);
+	targetsRow_->setVisible(chipCount > 0);
+
+	// Populate server list preserving user's choice when possible
+	const QString prevUrl = serverCombo_->currentData().toString();
+	const CurrentService svc = readCurrentService();
+	serverCombo_->blockSignals(true);
+	serverCombo_->clear();
+	int matchIndex = -1;
+	int prevIndex = -1;
+	for (int i = 0; i < static_cast<int>(view.servers.size()); ++i) {
+		const auto &choice = view.servers[static_cast<size_t>(i)];
+		const QString url = QString::fromStdString(choice.url);
+		serverCombo_->addItem(QString::fromStdString(choice.name), url);
+		if (normalizeRtmpUrl(choice.url) == normalizeRtmpUrl(svc.server))
+			matchIndex = i;
+		if (!prevUrl.isEmpty() && url == prevUrl)
+			prevIndex = i;
+	}
+	if (prevIndex >= 0)
+		serverCombo_->setCurrentIndex(prevIndex);
+	else if (matchIndex >= 0)
+		serverCombo_->setCurrentIndex(matchIndex);
+	serverCombo_->blockSignals(false);
+	serverCombo_->setVisible(view.servers.size() > 1);
+
+	restreamControls_->setVisible(!view.servers.empty());
+	onServerSelectionChanged();
+
+	titleRow_->setVisible(true);
+	if (!titleEdited_ && !titleInput_->hasFocus()) {
+		titleInput_->setText(QString::fromStdString(view.title));
+	}
+	setTitleBtn_->setEnabled(!savingTitle_);
+}
+
+void Dock::onServerSelectionChanged()
+{
+	if (!restreamView_ || restreamView_->locked || restreamView_->servers.empty())
+		return;
+	const RestreamView &view = *restreamView_;
+	const Current current = readCurrent();
+	const CurrentService svc = readCurrentService();
+	const QString selectedUrl = serverCombo_->currentData().toString();
+	const QString selectedName = serverCombo_->currentText();
+
+	const bool keyMatches = current.profile == kProfileName &&
+				matchesRestreamService(svc.type, svc.server, svc.keyId, view);
+	const bool exactServer = keyMatches &&
+				 normalizeRtmpUrl(svc.server) == normalizeRtmpUrl(selectedUrl.toStdString());
+
+	if (exactServer) {
+		const std::string serverName = matchingServerName(svc.server, view);
+		linkedLabel_->setText(tr_("Dock.RestreamLinked").arg(QString::fromStdString(serverName)));
+		linkedLabel_->setVisible(true);
+		linkRestreamBtn_->setVisible(false);
+	} else {
+		linkedLabel_->setVisible(false);
+		linkRestreamBtn_->setVisible(true);
+		linkRestreamBtn_->setEnabled(!linkingRestream_ && !current.busy);
+		if (linkingRestream_)
+			linkRestreamBtn_->setText(tr_("Dock.RestreamLinking"));
+		else if (keyMatches)
+			linkRestreamBtn_->setText(tr_("Dock.RestreamSwitch").arg(selectedName));
+		else
+			linkRestreamBtn_->setText(tr_("Dock.RestreamLink"));
+	}
+}
+
+void Dock::updateClipUi()
+{
+	if (apiKey_.empty())
+		return;
+	clipBtn_->setText(clipping_ ? tr_("Dock.ClipBusy") : tr_("Dock.ClipNow").arg(clipMinutes_));
+	const bool canClip = !clipping_ && (activeRecording_.has_value() || obs_frontend_streaming_active() ||
+					    (restreamView_ && restreamView_->live));
+	clipBtn_->setEnabled(canClip);
+	if (!clipping_ && clipNote_->text().isEmpty()) {
+		clipNote_->setText(activeRecording_.has_value() ? tr_("Dock.ClipReady") : tr_("Dock.ClipOffline"));
+	} else if (!clipping_ && activeRecording_.has_value() && clipNote_->text() == tr_("Dock.ClipOffline")) {
+		clipNote_->setText(tr_("Dock.ClipReady"));
+	} else if (!clipping_ && !activeRecording_.has_value() && clipNote_->text() == tr_("Dock.ClipReady")) {
+		clipNote_->setText(tr_("Dock.ClipOffline"));
+	}
+}
+
+void Dock::setClipMinutes(int minutes)
+{
+	clipMinutes_ = minutes;
+	clipMin1Btn_->setChecked(minutes == 1);
+	clipMin2Btn_->setChecked(minutes == 2);
+	clipMin5Btn_->setChecked(minutes == 5);
+	updateClipUi();
+}
+
+void Dock::connectAccount()
+{
+	if (connecting_ || shuttingDown_)
+		return;
+	const std::string key = apiKeyInput_->text().trimmed().toStdString();
+	if (!isPlausibleApiKey(key)) {
+		accountNote_->setText(tr_("Dock.InvalidKey"));
+		return;
+	}
+
+	connecting_ = true;
+	accountNote_->setText(QString());
+	updateAccountUi();
+
+	const uint64_t gen = ++generation_;
+	QPointer<Dock> self(this);
+	auto alive = alive_;
+	HttpRequest req;
+	req.method = "GET";
+	req.url = apiBaseUrl() + "/v1/restream";
+	req.bearerToken = key;
+
+	httpSend(std::move(req), [self, alive, gen, key](HttpResponse resp) {
+		if (!alive->load())
+			return;
+		QMetaObject::invokeMethod(
+			qApp,
+			[self, alive, gen, key, resp = std::move(resp)]() {
+				if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen)
+					return;
+				self->connecting_ = false;
+				if (!resp.error.empty()) {
+					obs_log(LOG_WARNING, "account connect network error: %s",
+						redactSecrets(resp.error).c_str());
+					self->accountNote_->setText(
+						tr_("Dock.NetworkFailed").arg(QString::fromStdString(resp.error)));
+					self->updateAccountUi();
+					return;
+				}
+				if (resp.status == 401 || resp.status == 403) {
+					self->accountNote_->setText(tr_("Dock.AuthFailed"));
+					self->updateAccountUi();
+					return;
+				}
+				// 200 (RestreamView or {locked:true}) or 404 (valid account without restream enabled)
+				// both confirm the API key is authenticated; verify 404 via /v1/live before accepting.
+				if (resp.status == 200) {
+					auto view = parseRestreamView(resp.body);
+					if (!view) {
+						self->accountNote_->setText(
+							tr_("Dock.NetworkFailed").arg(QStringLiteral("bad response")));
+						self->updateAccountUi();
+						return;
+					}
+					if (!saveApiKey(key)) {
+						self->accountNote_->setText(tr_("Dock.KeychainFailed"));
+						self->updateAccountUi();
+						return;
+					}
+					self->apiKey_ = key;
+					self->apiKeyInput_->clear();
+					self->restreamView_ = std::move(*view);
+					self->accountNote_->setText(QString());
+					self->updateAccountUi();
+					self->updateHeaderBadge();
+					self->fetchLiveRecordings();
+					return;
+				}
+				if (resp.status == 404) {
+					// Key may still be valid on an account without restream enabled; check /v1/live.
+					HttpRequest liveReq;
+					liveReq.method = "GET";
+					liveReq.url = self->apiBaseUrl() + "/v1/live";
+					liveReq.bearerToken = key;
+					self->connecting_ = true;
+					self->updateAccountUi();
+					httpSend(std::move(liveReq), [self, alive, gen, key](HttpResponse liveResp) {
+						if (!alive->load())
+							return;
+						QMetaObject::invokeMethod(
+							qApp,
+							[self, alive, gen, key, liveResp = std::move(liveResp)]() {
+								if (!self || !alive->load() || self->shuttingDown_ ||
+								    self->generation_ != gen)
+									return;
+								self->connecting_ = false;
+								if (liveResp.status == 200) {
+									if (!saveApiKey(key)) {
+										self->accountNote_->setText(
+											tr_("Dock.KeychainFailed"));
+										self->updateAccountUi();
+										return;
+									}
+									self->apiKey_ = key;
+									self->apiKeyInput_->clear();
+									RestreamView locked;
+									locked.locked = true;
+									self->restreamView_ = locked;
+									if (auto recs =
+										    parseLiveRecordings(liveResp.body))
+										self->activeRecording_ =
+											pickActiveRecording(*recs);
+									self->accountNote_->setText(QString());
+									self->updateAccountUi();
+									self->updateHeaderBadge();
+									return;
+								}
+								self->accountNote_->setText(tr_("Dock.AuthFailed"));
+								self->updateAccountUi();
+							},
+							Qt::QueuedConnection);
+					});
+					return;
+				}
+				const std::string err = parseErrorMessage(resp.body);
+				self->accountNote_->setText(
+					err.empty() ? tr_("Dock.NetworkFailed").arg(QString("HTTP %1").arg(resp.status))
+						    : QString::fromStdString(err));
+				self->updateAccountUi();
+			},
+			Qt::QueuedConnection);
+	});
+}
+
+void Dock::disconnectAccount()
+{
+	if (shuttingDown_)
+		return;
+	++generation_;
+	clearApiKey();
+	std::fill(apiKey_.begin(), apiKey_.end(), '\0');
+	apiKey_.clear();
+	restreamView_.reset();
+	activeRecording_.reset();
+	titleEdited_ = false;
+	connecting_ = false;
+	linkingRestream_ = false;
+	savingTitle_ = false;
+	clipping_ = false;
+	accountNote_->setText(QString());
+	clipNote_->setText(QString());
+	updateAccountUi();
+	updateHeaderBadge();
+}
+
+void Dock::syncCloud()
+{
+	if (shuttingDown_ || apiKey_.empty())
+		return;
+	const uint64_t gen = generation_;
+	QPointer<Dock> self(this);
+	auto alive = alive_;
+
+	HttpRequest req;
+	req.method = "GET";
+	req.url = apiBaseUrl() + "/v1/restream";
+	req.bearerToken = apiKey_;
+
+	httpSend(std::move(req), [self, alive, gen](HttpResponse resp) {
+		if (!alive->load())
+			return;
+		QMetaObject::invokeMethod(
+			qApp,
+			[self, alive, gen, resp = std::move(resp)]() {
+				if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen)
+					return;
+				if (!resp.error.empty()) {
+					obs_log(LOG_WARNING, "restream sync error: %s",
+						redactSecrets(resp.error).c_str());
+					return;
+				}
+				if (resp.status == 401) {
+					self->disconnectAccount();
+					self->accountNote_->setText(tr_("Dock.AuthFailed"));
+					return;
+				}
+				if (resp.status == 200) {
+					if (auto view = parseRestreamView(resp.body)) {
+						self->restreamView_ = std::move(*view);
+						self->updateRestreamUi();
+						self->updateHeaderBadge();
+						self->updatePollInterval();
+					}
+				} else if (resp.status == 404) {
+					RestreamView locked;
+					locked.locked = true;
+					self->restreamView_ = locked;
+					self->updateRestreamUi();
+				}
+			},
+			Qt::QueuedConnection);
+	});
+
+	fetchLiveRecordings();
+}
+
+void Dock::fetchLiveRecordings()
+{
+	if (shuttingDown_ || apiKey_.empty())
+		return;
+	const uint64_t gen = generation_;
+	QPointer<Dock> self(this);
+	auto alive = alive_;
+
+	HttpRequest req;
+	req.method = "GET";
+	req.url = apiBaseUrl() + "/v1/live";
+	req.bearerToken = apiKey_;
+
+	httpSend(std::move(req), [self, alive, gen](HttpResponse resp) {
+		if (!alive->load())
+			return;
+		QMetaObject::invokeMethod(
+			qApp,
+			[self, alive, gen, resp = std::move(resp)]() {
+				if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen)
+					return;
+				if (resp.status == 200) {
+					if (auto recs = parseLiveRecordings(resp.body)) {
+						self->activeRecording_ = pickActiveRecording(*recs);
+						self->updateClipUi();
+					}
+				}
+			},
+			Qt::QueuedConnection);
+	});
+}
+
+void Dock::linkRestream()
+{
+	if (shuttingDown_ || apiKey_.empty() || !restreamView_ || linkingRestream_)
+		return;
+	const std::string serverUrl = serverCombo_->currentData().toString().toStdString();
+	const QString serverName = serverCombo_->currentText();
+	if (!isValidRtmpUrl(serverUrl))
+		return;
+
+	const Current current = readCurrent();
+	if (current.busy) {
+		accountNote_->setText(tr_("Dock.Busy"));
+		return;
+	}
+
+	// If OBS's StormClip profile already holds the matching Restream key, just switch the edge server URL
+	// without rotating the user's ingest key.
+	const CurrentService svc = readCurrentService();
+	if (current.profile == kProfileName &&
+	    matchesRestreamService(svc.type, svc.server, svc.keyId, *restreamView_)) {
+		const ServiceOutcome out = applyRestreamService(serverUrl, {});
+		if (out == ServiceOutcome::Applied) {
+			accountNote_->setText(tr_("Dock.RestreamLinkedNote").arg(serverName));
+			refresh();
+			return;
+		}
+		accountNote_->setText(out == ServiceOutcome::Busy ? tr_("Dock.Busy") : tr_("Dock.RestreamFailed"));
+		return;
+	}
+
+	// Otherwise ask StormClip for an ingest key and configure OBS's StormClip profile in one step.
+	linkingRestream_ = true;
+	accountNote_->setText(QString());
+	onServerSelectionChanged();
+
+	const uint64_t gen = generation_;
+	QPointer<Dock> self(this);
+	auto alive = alive_;
+	HttpRequest req;
+	req.method = "POST";
+	req.url = apiBaseUrl() + "/v1/restream/key";
+	req.bearerToken = apiKey_;
+
+	httpSend(std::move(req), [self, alive, gen, serverUrl, serverName](HttpResponse resp) {
+		if (!alive->load())
+			return;
+		QMetaObject::invokeMethod(
+			qApp,
+			[self, alive, gen, serverUrl, serverName, resp = std::move(resp)]() {
+				if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen)
+					return;
+				self->linkingRestream_ = false;
+				if (!resp.error.empty()) {
+					self->accountNote_->setText(
+						tr_("Dock.NetworkFailed").arg(QString::fromStdString(resp.error)));
+					self->onServerSelectionChanged();
+					return;
+				}
+				if (resp.status == 201 || resp.status == 200) {
+					auto parsed = parseRestreamKeyResult(resp.body);
+					if (!parsed) {
+						self->accountNote_->setText(tr_("Dock.RestreamFailed"));
+						self->onServerSelectionChanged();
+						return;
+					}
+					self->restreamView_ = parsed->view;
+					const ServiceOutcome out = applyRestreamService(serverUrl, parsed->streamKey);
+					if (out == ServiceOutcome::Applied) {
+						self->accountNote_->setText(
+							tr_("Dock.RestreamLinkedNote").arg(serverName));
+					} else if (out == ServiceOutcome::Busy) {
+						self->accountNote_->setText(tr_("Dock.Busy"));
+					} else {
+						self->accountNote_->setText(tr_("Dock.RestreamFailed"));
+					}
+					self->refresh();
+					return;
+				}
+				const std::string err = parseErrorMessage(resp.body);
+				self->accountNote_->setText(err.empty() ? tr_("Dock.RestreamFailed")
+									: QString::fromStdString(err));
+				self->onServerSelectionChanged();
+			},
+			Qt::QueuedConnection);
+	});
+}
+
+void Dock::saveStreamTitle()
+{
+	if (shuttingDown_ || apiKey_.empty() || savingTitle_)
+		return;
+	const std::string title = titleInput_->text().trimmed().toStdString();
+	savingTitle_ = true;
+	setTitleBtn_->setEnabled(false);
+
+	const uint64_t gen = generation_;
+	QPointer<Dock> self(this);
+	auto alive = alive_;
+	HttpRequest req;
+	req.method = "PUT";
+	req.url = apiBaseUrl() + "/v1/restream/title";
+	req.bearerToken = apiKey_;
+	req.body = buildTitleBody(title);
+
+	httpSend(std::move(req), [self, alive, gen](HttpResponse resp) {
+		if (!alive->load())
+			return;
+		QMetaObject::invokeMethod(
+			qApp,
+			[self, alive, gen, resp = std::move(resp)]() {
+				if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen)
+					return;
+				self->savingTitle_ = false;
+				self->setTitleBtn_->setEnabled(true);
+				if (!resp.error.empty()) {
+					self->accountNote_->setText(
+						tr_("Dock.NetworkFailed").arg(QString::fromStdString(resp.error)));
+					return;
+				}
+				if (resp.status == 200) {
+					self->titleEdited_ = false;
+					if (auto view = parseRestreamView(resp.body))
+						self->restreamView_ = std::move(*view);
+					self->accountNote_->setText(tr_("Dock.TitleSaved"));
+					self->updateRestreamUi();
+					return;
+				}
+				const std::string err = parseErrorMessage(resp.body);
+				self->accountNote_->setText(
+					err.empty() ? tr_("Dock.NetworkFailed").arg(QString("HTTP %1").arg(resp.status))
+						    : QString::fromStdString(err));
+			},
+			Qt::QueuedConnection);
+	});
+}
+
+void Dock::clipLastMinute()
+{
+	if (shuttingDown_ || clipping_)
+		return;
+	if (apiKey_.empty()) {
+		accountNote_->setText(tr_("Dock.ClipSignInFirst"));
+		return;
+	}
+
+	clipping_ = true;
+	clipNote_->setText(tr_("Dock.ClipBusy"));
+	updateClipUi();
+
+	const uint64_t gen = generation_;
+	const int minutes = clipMinutes_;
+	QPointer<Dock> self(this);
+	auto alive = alive_;
+
+	auto sendClip = [self, alive, gen, minutes](const std::string &recId) {
+		if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen)
+			return;
+		HttpRequest req;
+		req.method = "POST";
+		req.url = self->apiBaseUrl() + "/v1/live/" + recId + "/clip";
+		req.bearerToken = self->apiKey_;
+		req.body = buildClipBody(minutes);
+		httpSend(std::move(req), [self, alive, gen](HttpResponse resp) {
+			if (!alive->load())
+				return;
+			QMetaObject::invokeMethod(
+				qApp,
+				[self, alive, gen, resp = std::move(resp)]() {
+					if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen)
+						return;
+					self->clipping_ = false;
+					if (!resp.error.empty()) {
+						self->clipNote_->setText(
+							tr_("Dock.NetworkFailed")
+								.arg(QString::fromStdString(resp.error)));
+					} else if (resp.status == 201 || resp.status == 200) {
+						auto res = parseClipResult(resp.body);
+						obs_log(LOG_INFO, "live clip queued: job=%s",
+							res ? res->jobId.c_str() : "unknown");
+						self->clipNote_->setText(tr_("Dock.ClipQueued"));
+					} else {
+						const std::string err = parseErrorMessage(resp.body);
+						self->clipNote_->setText(
+							err.empty() ? tr_("Dock.NetworkFailed")
+									      .arg(QString("HTTP %1").arg(resp.status))
+								    : QString::fromStdString(err));
+					}
+					self->updateClipUi();
+				},
+				Qt::QueuedConnection);
+		});
+	};
+
+	if (activeRecording_.has_value()) {
+		sendClip(activeRecording_->id);
+		return;
+	}
+
+	// Fetch live recordings on demand in case the user pressed the hotkey right after going live.
+	HttpRequest liveReq;
+	liveReq.method = "GET";
+	liveReq.url = apiBaseUrl() + "/v1/live";
+	liveReq.bearerToken = apiKey_;
+	httpSend(std::move(liveReq), [self, alive, gen, sendClip](HttpResponse resp) {
+		if (!alive->load())
+			return;
+		QMetaObject::invokeMethod(
+			qApp,
+			[self, alive, gen, sendClip, resp = std::move(resp)]() {
+				if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen)
+					return;
+				if (resp.status == 200) {
+					if (auto recs = parseLiveRecordings(resp.body)) {
+						self->activeRecording_ = pickActiveRecording(*recs);
+						if (self->activeRecording_.has_value()) {
+							sendClip(self->activeRecording_->id);
+							return;
+						}
+					}
+				}
+				self->clipping_ = false;
+				self->clipNote_->setText(
+					resp.error.empty()
+						? tr_("Dock.ClipNoRecording")
+						: tr_("Dock.NetworkFailed").arg(QString::fromStdString(resp.error)));
+				self->updateClipUi();
+			},
+			Qt::QueuedConnection);
+	});
 }
 
 void Dock::apply()
@@ -189,7 +1350,7 @@ void Dock::selfTest()
 	if (auto *holder = qobject_cast<QDockWidget *>(parentWidget())) {
 		holder->setAttribute(Qt::WA_DontShowOnScreen);
 		holder->setFloating(true);
-		holder->resize(320, 240);
+		holder->resize(340, 480);
 		holder->show();
 	}
 
