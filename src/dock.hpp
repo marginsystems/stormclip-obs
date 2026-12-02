@@ -138,10 +138,17 @@ private:
 	QPointer<QTimer> pollTimer_;
 	QPointer<QTimer> selfTestTimer_;
 
+	struct PendingRestreamLink {
+		std::string serverUrl;
+		std::string streamKey;
+		QString serverName;
+	};
+
 	std::string lastProfile_;
 	std::string apiKey_;
 	std::optional<RestreamView> restreamView_;
 	std::optional<LiveRecording> activeRecording_;
+	std::optional<PendingRestreamLink> pendingRestreamLink_;
 	bool titleEdited_ = false;
 	int clipMinutes_ = 1;
 
