@@ -22,22 +22,126 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #import <Foundation/Foundation.h>
 
-#include <atomic>
 #include <condition_variable>
+#include <map>
 #include <mutex>
+
+namespace {
+
+    constexpr size_t kMaxResponseBytes = 256 * 1024;
+    constexpr double kTimeoutSeconds = 15.0;
+
+    struct TaskState {
+        stormclip::HttpCallback callback;
+        std::string body;
+        int status = 0;
+        bool overflow = false;
+    };
+
+    std::mutex gMutex;
+    std::condition_variable gCv;
+    NSURLSession *gSession = nil;
+    id<NSURLSessionDataDelegate> gDelegate = nil;
+    std::map<NSUInteger, TaskState> gTasks;
+    int gInFlight = 0;
+    bool gShuttingDown = false;
+
+}  // namespace
+
+@interface StormClipHttpDelegate : NSObject <NSURLSessionDataDelegate>
+@end
+
+@implementation StormClipHttpDelegate
+
+- (void)URLSession:(NSURLSession *)session
+              dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveResponse:(NSURLResponse *)response
+     completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler
+{
+    (void) session;
+    bool allow = true;
+    if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+        auto *httpResp = (NSHTTPURLResponse *) response;
+        const long long expected = httpResp.expectedContentLength;
+        std::lock_guard<std::mutex> lock(gMutex);
+        auto it = gTasks.find(dataTask.taskIdentifier);
+        if (it != gTasks.end()) {
+            it->second.status = static_cast<int>(httpResp.statusCode);
+            if (expected > 0 && static_cast<size_t>(expected) > kMaxResponseBytes) {
+                it->second.overflow = true;
+                allow = false;
+            }
+        }
+    }
+    completionHandler(allow ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveData:(NSData *)data
+{
+    (void) session;
+    if (!data || data.length == 0)
+        return;
+    bool cancel = false;
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        auto it = gTasks.find(dataTask.taskIdentifier);
+        if (it != gTasks.end()) {
+            if (it->second.body.size() + data.length > kMaxResponseBytes) {
+                it->second.overflow = true;
+                it->second.body.clear();
+                cancel = true;
+            } else {
+                it->second.body.append(static_cast<const char *>(data.bytes), data.length);
+            }
+        }
+    }
+    if (cancel)
+        [dataTask cancel];
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error
+{
+    (void) session;
+    stormclip::HttpCallback cb;
+    stormclip::HttpResponse result;
+    bool deliver = false;
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        auto it = gTasks.find(task.taskIdentifier);
+        if (it != gTasks.end()) {
+            cb = std::move(it->second.callback);
+            result.status = it->second.status;
+            result.body = std::move(it->second.body);
+            if (it->second.overflow) {
+                result.status = 0;
+                result.body.clear();
+                result.error = "Response too large";
+            } else if (error) {
+                NSString *desc = error.localizedDescription;
+                result.status = 0;
+                result.body.clear();
+                result.error = desc ? desc.UTF8String : "Network error";
+            }
+            gTasks.erase(it);
+        }
+        deliver = !gShuttingDown;
+    }
+
+    if (deliver && cb)
+        cb(std::move(result));
+
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        --gInFlight;
+        gCv.notify_all();
+    }
+}
+
+@end
 
 namespace stormclip {
 
     namespace {
-
-        constexpr size_t kMaxResponseBytes = 256 * 1024;
-        constexpr double kTimeoutSeconds = 15.0;
-
-        std::mutex gMutex;
-        std::condition_variable gCv;
-        NSURLSession *gSession = nil;
-        int gInFlight = 0;
-        bool gShuttingDown = false;
 
         NSURLSession *ensureSessionLocked()
         {
@@ -47,12 +151,19 @@ namespace stormclip {
                 cfg.timeoutIntervalForResource = kTimeoutSeconds * 2.0;
                 cfg.HTTPShouldSetCookies = NO;
                 cfg.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyNever;
-                gSession = [NSURLSession sessionWithConfiguration:cfg];
+                gDelegate = [[StormClipHttpDelegate alloc] init];
+                gSession = [NSURLSession sessionWithConfiguration:cfg delegate:gDelegate delegateQueue:nil];
             }
             return gSession;
         }
 
     }  // namespace
+
+    void httpInit()
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        gShuttingDown = false;
+    }
 
     void httpSend(HttpRequest request, HttpCallback onDone)
     {
@@ -63,26 +174,9 @@ namespace stormclip {
         }
 
         @autoreleasepool {
-            NSURLSession *session = nil;
-            {
-                std::lock_guard<std::mutex> lock(gMutex);
-                if (gShuttingDown) {
-                    if (onDone)
-                        onDone({0, {}, "Plugin shutting down"});
-                    return;
-                }
-                session = ensureSessionLocked();
-                ++gInFlight;
-            }
-
             NSString *urlStr = [NSString stringWithUTF8String:request.url.c_str()];
             NSURL *nsUrl = urlStr ? [NSURL URLWithString:urlStr] : nil;
             if (!nsUrl) {
-                {
-                    std::lock_guard<std::mutex> lock(gMutex);
-                    --gInFlight;
-                    gCv.notify_all();
-                }
                 if (onDone)
                     onDone({0, {}, "Invalid URL"});
                 return;
@@ -102,46 +196,28 @@ namespace stormclip {
                 nsReq.HTTPBody = [NSData dataWithBytes:request.body.data() length:request.body.size()];
             }
 
-            auto cb = std::make_shared<HttpCallback>(std::move(onDone));
-            NSURLSessionDataTask *task = [session
-                dataTaskWithRequest:nsReq completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-                    HttpResponse result;
-                    if (error) {
-                        NSString *desc = error.localizedDescription;
-                        result.error = desc ? desc.UTF8String : "Network error";
-                    } else if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-                        auto *httpResp = (NSHTTPURLResponse *) response;
-                        result.status = static_cast<int>(httpResp.statusCode);
-                        if (data && data.length > 0) {
-                            const size_t len = std::min<size_t>(data.length, kMaxResponseBytes);
-                            result.body.assign(static_cast<const char *>(data.bytes), len);
-                        }
-                    } else {
-                        result.error = "Unexpected response";
-                    }
-
-                    bool deliver = false;
-                    {
-                        std::lock_guard<std::mutex> lock(gMutex);
-                        deliver = !gShuttingDown;
-                    }
-                    if (deliver && cb && *cb)
-                        (*cb)(std::move(result));
-
-                    {
-                        std::lock_guard<std::mutex> lock(gMutex);
-                        --gInFlight;
-                        gCv.notify_all();
-                    }
-                }];
+            NSURLSessionDataTask *task = nil;
+            bool rejected = false;
+            {
+                std::lock_guard<std::mutex> lock(gMutex);
+                if (gShuttingDown) {
+                    rejected = true;
+                } else {
+                    NSURLSession *session = ensureSessionLocked();
+                    task = [session dataTaskWithRequest:nsReq];
+                    TaskState state;
+                    state.callback = std::move(onDone);
+                    gTasks[task.taskIdentifier] = std::move(state);
+                    ++gInFlight;
+                }
+            }
+            if (rejected) {
+                if (onDone)
+                    onDone({0, {}, "Plugin shutting down"});
+                return;
+            }
             [task resume];
         }
-    }
-
-    void httpInit()
-    {
-        std::lock_guard<std::mutex> lock(gMutex);
-        gShuttingDown = false;
     }
 
     void httpShutdown()
@@ -153,12 +229,13 @@ namespace stormclip {
                 gShuttingDown = true;
                 session = gSession;
                 gSession = nil;
+                gDelegate = nil;
             }
             if (session)
                 [session invalidateAndCancel];
 
             std::unique_lock<std::mutex> lock(gMutex);
-            gCv.wait_for(lock, std::chrono::seconds(3), []() {
+            gCv.wait(lock, []() {
                 return gInFlight == 0;
             });
         }

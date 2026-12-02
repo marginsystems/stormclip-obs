@@ -27,7 +27,6 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QPointer>
 #include <QUrl>
 
-#include <algorithm>
 #include <memory>
 
 namespace stormclip {
@@ -35,10 +34,33 @@ namespace stormclip {
 namespace {
 
 constexpr int kTimeoutMs = 15000;
-constexpr qint64 kMaxResponseBytes = 256 * 1024;
+constexpr size_t kMaxResponseBytes = 256 * 1024;
 
 QPointer<QNetworkAccessManager> gManager;
 bool gShuttingDown = false;
+
+bool isHttpStatusError(QNetworkReply::NetworkError err)
+{
+	switch (err) {
+	case QNetworkReply::NoError:
+	case QNetworkReply::ContentAccessDenied:
+	case QNetworkReply::ContentOperationNotPermittedError:
+	case QNetworkReply::ContentNotFoundError:
+	case QNetworkReply::AuthenticationRequiredError:
+	case QNetworkReply::ContentReSendError:
+	case QNetworkReply::ContentConflictError:
+	case QNetworkReply::ContentGoneError:
+	case QNetworkReply::UnknownContentError:
+	case QNetworkReply::ProtocolInvalidOperationError:
+	case QNetworkReply::InternalServerError:
+	case QNetworkReply::OperationNotImplementedError:
+	case QNetworkReply::ServiceUnavailableError:
+	case QNetworkReply::UnknownServerError:
+		return true;
+	default:
+		return false;
+	}
+}
 
 } // namespace
 
@@ -78,21 +100,58 @@ void httpSend(HttpRequest request, HttpCallback onDone)
 	else
 		reply = gManager->get(qreq);
 
-	auto cb = std::make_shared<HttpCallback>(std::move(onDone));
-	QObject::connect(reply, &QNetworkReply::finished, reply, [reply, cb]() {
+	struct State {
+		HttpCallback cb;
+		std::string body;
+		bool overflow = false;
+	};
+	auto state = std::make_shared<State>();
+	state->cb = std::move(onDone);
+
+	QObject::connect(reply, &QNetworkReply::readyRead, reply, [reply, state]() {
+		if (state->overflow) {
+			reply->readAll();
+			return;
+		}
+		const QByteArray chunk = reply->read(static_cast<qint64>(kMaxResponseBytes - state->body.size() + 1));
+		if (state->body.size() + static_cast<size_t>(chunk.size()) > kMaxResponseBytes) {
+			state->overflow = true;
+			state->body.clear();
+			reply->abort();
+			return;
+		}
+		state->body.append(chunk.constData(), static_cast<size_t>(chunk.size()));
+	});
+
+	QObject::connect(reply, &QNetworkReply::finished, reply, [reply, state]() {
 		HttpResponse resp;
 		const QVariant statusVar = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
 		if (statusVar.isValid())
 			resp.status = statusVar.toInt();
-		if (reply->error() != QNetworkReply::NoError && resp.status == 0) {
+
+		if (!state->overflow && reply->bytesAvailable() > 0) {
+			const QByteArray tail =
+				reply->read(static_cast<qint64>(kMaxResponseBytes - state->body.size() + 1));
+			if (state->body.size() + static_cast<size_t>(tail.size()) > kMaxResponseBytes) {
+				state->overflow = true;
+				state->body.clear();
+			} else {
+				state->body.append(tail.constData(), static_cast<size_t>(tail.size()));
+			}
+		}
+
+		if (state->overflow) {
+			resp.status = 0;
+			resp.error = "Response too large";
+		} else if (!isHttpStatusError(reply->error()) || resp.status == 0) {
+			resp.status = 0;
 			resp.error = reply->errorString().toStdString();
 		} else {
-			const QByteArray raw = reply->read(kMaxResponseBytes);
-			resp.body.assign(raw.constData(), static_cast<size_t>(raw.size()));
+			resp.body = std::move(state->body);
 		}
 		reply->deleteLater();
-		if (!gShuttingDown && cb && *cb)
-			(*cb)(std::move(resp));
+		if (!gShuttingDown && state->cb)
+			state->cb(std::move(resp));
 	});
 }
 

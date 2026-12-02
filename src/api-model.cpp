@@ -22,6 +22,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <utility>
 #include <variant>
@@ -52,11 +53,22 @@ struct JsonValue {
 		if (!isNumber())
 			return fallback;
 		const double d = std::get<double>(value);
-		if (!std::isfinite(d))
+		// Exact integer range of IEEE-754 double (2^53), safely within int64_t without domain error.
+		constexpr double kMaxExactInt = 9007199254740992.0;
+		if (!std::isfinite(d) || d < -kMaxExactInt || d > kMaxExactInt)
 			return fallback;
 		return static_cast<int64_t>(std::llround(d));
 	}
-	int asInt(int fallback = 0) const { return static_cast<int>(asInt64(fallback)); }
+	int asInt(int fallback = 0) const
+	{
+		if (!isNumber())
+			return fallback;
+		const double d = std::get<double>(value);
+		if (!std::isfinite(d) || d < static_cast<double>(std::numeric_limits<int>::min()) ||
+		    d > static_cast<double>(std::numeric_limits<int>::max()))
+			return fallback;
+		return static_cast<int>(std::llround(d));
+	}
 	std::string asString(const std::string &fallback = {}) const
 	{
 		return isString() ? std::get<std::string>(value) : fallback;
@@ -622,10 +634,9 @@ bool isAllowedApiUrl(const std::string &url)
 
 bool isValidRtmpUrl(const std::string &url)
 {
-	const std::string s = trim(url);
-	if (s.empty())
+	if (url.empty())
 		return false;
-	std::string lower = s;
+	std::string lower = url;
 	for (char &c : lower)
 		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 	size_t schemeEnd = 0;
@@ -636,14 +647,14 @@ bool isValidRtmpUrl(const std::string &url)
 	else
 		return false;
 
-	for (unsigned char c : s) {
+	for (unsigned char c : url) {
 		if (std::isspace(c) || c < 0x20 || c == '"' || c == '\'' || c == '\\')
 			return false;
 	}
-	const size_t slash = s.find('/', schemeEnd);
+	const size_t slash = url.find('/', schemeEnd);
 	if (slash == std::string::npos || slash == schemeEnd)
 		return false;
-	return slash + 1 < s.size();
+	return slash + 1 < url.size();
 }
 
 std::string normalizeRtmpUrl(const std::string &url)
@@ -664,13 +675,16 @@ std::string normalizeRtmpUrl(const std::string &url)
 
 std::string extractRestreamKeyId(const std::string &streamKey)
 {
-	const std::string s = trim(streamKey);
-	if (s.rfind("rs_", 0) != 0)
+	if (streamKey.rfind("rs_", 0) != 0)
 		return {};
-	const size_t q = s.find("?pass=");
-	if (q == std::string::npos || q <= 3 || q + 6 >= s.size())
+	for (unsigned char c : streamKey) {
+		if (std::isspace(c) || c < 0x20)
+			return {};
+	}
+	const size_t q = streamKey.find("?pass=");
+	if (q == std::string::npos || q <= 3 || q + 6 >= streamKey.size())
 		return {};
-	return s.substr(0, q);
+	return streamKey.substr(0, q);
 }
 
 std::string matchingServerName(const std::string &obsServerUrl, const RestreamView &view)

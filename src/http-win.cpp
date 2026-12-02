@@ -166,13 +166,38 @@ HttpResponse executeSync(const HttpRequest &request)
 
 				char buf[4096];
 				DWORD avail = 0;
-				while (resp.body.size() < kMaxResponseBytes && WinHttpQueryDataAvailable(req, &avail) &&
-				       avail > 0) {
-					const DWORD toRead = static_cast<DWORD>(std::min<size_t>(
-						{avail, sizeof(buf), kMaxResponseBytes - resp.body.size()}));
-					DWORD read = 0;
-					if (!WinHttpReadData(req, buf, toRead, &read) || read == 0)
+				while (true) {
+					if (!WinHttpQueryDataAvailable(req, &avail)) {
+						resp.status = 0;
+						resp.body.clear();
+						resp.error = "Network read failed";
 						break;
+					}
+					if (avail == 0)
+						break;
+					if (resp.body.size() >= kMaxResponseBytes) {
+						resp.status = 0;
+						resp.body.clear();
+						resp.error = "Response too large";
+						break;
+					}
+					const DWORD toRead = static_cast<DWORD>(std::min<size_t>(
+						{avail, sizeof(buf), kMaxResponseBytes - resp.body.size() + 1}));
+					DWORD read = 0;
+					if (!WinHttpReadData(req, buf, toRead, &read)) {
+						resp.status = 0;
+						resp.body.clear();
+						resp.error = "Network read failed";
+						break;
+					}
+					if (read == 0)
+						break;
+					if (resp.body.size() + read > kMaxResponseBytes) {
+						resp.status = 0;
+						resp.body.clear();
+						resp.error = "Response too large";
+						break;
+					}
 					resp.body.append(buf, read);
 				}
 			}
@@ -205,12 +230,12 @@ void httpSend(HttpRequest request, HttpCallback onDone)
 
 	std::vector<std::thread> finished;
 	auto done = std::make_shared<std::atomic<bool>>(false);
+	bool rejected = false;
 	{
 		std::lock_guard<std::mutex> lock(gMutex);
 		reapFinishedWorkersLocked(finished);
 		if (gShuttingDown) {
-			if (onDone)
-				onDone({0, {}, "Plugin shutting down"});
+			rejected = true;
 		} else {
 			std::thread t([req = std::move(request), cb = std::move(onDone), done]() {
 				HttpResponse resp = executeSync(req);
@@ -230,6 +255,8 @@ void httpSend(HttpRequest request, HttpCallback onDone)
 		if (t.joinable())
 			t.join();
 	}
+	if (rejected && onDone)
+		onDone({0, {}, "Plugin shutting down"});
 }
 
 void httpShutdown()

@@ -86,6 +86,11 @@ void testParseRestreamView()
 
 	check(!stormclip::parseRestreamView("not json").has_value(), "malformed json rejected");
 	check(!stormclip::parseRestreamView("[]").has_value(), "array rejected for object");
+
+	auto hugeNums =
+		stormclip::parseRestreamView(R"({"server":"rtmp://a/b","since":1e100,"kbps":1e30,"targets":[]})");
+	check(hugeNums.has_value() && hugeNums->sinceMs == 0 && hugeNums->kbps == 0,
+	      "out-of-range JSON numbers fall back safely instead of overflowing");
 }
 
 void testParseRestreamKey()
@@ -156,11 +161,13 @@ void testServiceMatchingAndValidation()
 	check(!stormclip::isValidRtmpUrl("https://stormclip.live/live"), "rejects https as rtmp");
 	check(!stormclip::isValidRtmpUrl("rtmp://ny.stormclip.live"), "rejects rtmp without path");
 	check(!stormclip::isValidRtmpUrl("rtmp://ny.stormclip.live/live bad"), "rejects whitespace in url");
+	check(!stormclip::isValidRtmpUrl(" rtmp://ny.stormclip.live/live "), "rejects padded rtmp url");
 
 	check(stormclip::normalizeRtmpUrl("  RTMP://NY.StormClip.Live/live/ ") == "rtmp://ny.stormclip.live/live",
 	      "normalizes scheme, host, and trailing slash");
 
 	check(stormclip::extractRestreamKeyId("rs_abc123?pass=secret") == "rs_abc123", "extracts rs_ key id");
+	check(stormclip::extractRestreamKeyId(" rs_abc123?pass=secret ").empty(), "rejects padded restream key");
 	check(stormclip::extractRestreamKeyId("live_12345_twitchkey").empty(), "ignores non-restream key");
 	check(stormclip::extractRestreamKeyId("rs_abc123?pass=").empty(), "rejects empty pass");
 
