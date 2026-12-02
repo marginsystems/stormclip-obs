@@ -18,6 +18,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "setup.hpp"
 
+#include "api-model.hpp"
+
 #include <obs.hpp>
 #include <obs-frontend-api.h>
 #include <util/config-file.h>
@@ -421,6 +423,85 @@ Applied applyPreset()
 		return backOut(result);
 	result.outcome = Outcome::Applied;
 	return result;
+}
+
+CurrentService readCurrentService()
+{
+	CurrentService out;
+	obs_service_t *svc = obs_frontend_get_streaming_service();
+	if (!svc)
+		return out;
+	const char *type = obs_service_get_type(svc);
+	if (type)
+		out.type = type;
+	OBSDataAutoRelease settings = obs_service_get_settings(svc);
+	if (!settings)
+		return out;
+	const char *server = obs_data_get_string(settings, "server");
+	if (server)
+		out.server = server;
+	const char *key = obs_data_get_string(settings, "key");
+	if (key && *key) {
+		out.hasKey = true;
+		out.keyId = extractRestreamKeyId(key);
+	}
+	return out;
+}
+
+ServiceOutcome applyRestreamService(const std::string &serverUrl, const std::string &streamKey)
+{
+	if (!isValidRtmpUrl(serverUrl))
+		return ServiceOutcome::InvalidInput;
+	if (!streamKey.empty() && extractRestreamKeyId(streamKey).empty())
+		return ServiceOutcome::InvalidInput;
+	if (busy())
+		return ServiceOutcome::Busy;
+
+	const std::string before = currentProfile();
+	bool switched = false;
+	if (before != kProfileName) {
+		const std::vector<std::string> names = profiles();
+		if (std::find(names.begin(), names.end(), kProfileName) != names.end())
+			obs_frontend_set_current_profile(kProfileName);
+		else
+			obs_frontend_duplicate_profile(kProfileName);
+		if (currentProfile() != kProfileName) {
+			if (!before.empty() && currentProfile() != before)
+				obs_frontend_set_current_profile(before.c_str());
+			return ServiceOutcome::Failed;
+		}
+		switched = true;
+	}
+
+	auto restoreOnFailure = [&](ServiceOutcome code) {
+		if (switched && !before.empty() && currentProfile() != before)
+			obs_frontend_set_current_profile(before.c_str());
+		return code;
+	};
+
+	std::string keyToWrite = streamKey;
+	if (keyToWrite.empty()) {
+		obs_service_t *existing = obs_frontend_get_streaming_service();
+		OBSDataAutoRelease existingSettings = existing ? obs_service_get_settings(existing) : nullptr;
+		const char *existingKey = existingSettings ? obs_data_get_string(existingSettings, "key") : nullptr;
+		if (!existingKey || extractRestreamKeyId(existingKey).empty())
+			return restoreOnFailure(ServiceOutcome::InvalidInput);
+		keyToWrite = existingKey;
+	}
+
+	OBSDataAutoRelease settings = obs_data_create();
+	if (!settings)
+		return restoreOnFailure(ServiceOutcome::Failed);
+	obs_data_set_string(settings, "server", serverUrl.c_str());
+	obs_data_set_string(settings, "key", keyToWrite.c_str());
+
+	OBSServiceAutoRelease service = obs_service_create("rtmp_custom", "default_service", settings, nullptr);
+	if (!service)
+		return restoreOnFailure(ServiceOutcome::Failed);
+
+	obs_frontend_set_streaming_service(service);
+	obs_frontend_save_streaming_service();
+	return ServiceOutcome::Applied;
 }
 
 } // namespace stormclip

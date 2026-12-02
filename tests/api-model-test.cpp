@@ -1,0 +1,207 @@
+/*
+StormClip for OBS Studio
+Copyright (C) 2026 Mergestorm, Inc. <contact@mergestorm.ai>
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation; either version 2 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along
+with this program. If not, see <https://www.gnu.org/licenses/>
+*/
+
+#include "api-model.hpp"
+
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int failed = 0;
+
+void check(bool ok, const char *what)
+{
+	if (!ok) {
+		std::cerr << "FAIL: " << what << "\n";
+		++failed;
+	}
+}
+
+void testParseRestreamView()
+{
+	const std::string json = R"({
+		"server": "rtmp://ny.stormclip.live/live",
+		"servers": [
+			{"name": "New York", "url": "rtmp://ny.stormclip.live/live"},
+			{"name": "Singapore", "url": "rtmp://sg.stormclip.live/live"}
+		],
+		"key": {"id": "rs_abc123", "createdAt": 1764600000000},
+		"relay": true,
+		"live": true,
+		"since": 1764601234000,
+		"video": "1920x1080 60fps",
+		"kbps": 5940,
+		"title": "Building StormClip \"Live\"!",
+		"targets": [
+			{"platform": "twitch", "name": "Twitch", "saved": true, "on": true, "status": "live", "channel": {"id": "foo", "name": "FooStream", "from": "account"}},
+			{"platform": "kick", "name": "Kick", "saved": true, "on": true, "status": "error", "error": "Check key", "channel": {"id": "bar", "name": "bar", "from": "saved"}},
+			{"platform": "youtube", "name": "YouTube", "saved": false, "on": false, "channel": null}
+		]
+	})";
+
+	auto view = stormclip::parseRestreamView(json);
+	check(view.has_value(), "restream view parses");
+	if (!view)
+		return;
+	check(!view->locked, "not locked");
+	check(view->server == "rtmp://ny.stormclip.live/live", "primary server");
+	check(view->servers.size() == 2, "two edge servers parsed");
+	check(view->servers[1].name == "Singapore", "second edge name");
+	check(view->keyId == "rs_abc123", "key id parsed");
+	check(view->relay && view->live, "relay and live flags");
+	check(view->sinceMs == 1764601234000LL, "since timestamp");
+	check(view->kbps == 5940, "live bitrate");
+	check(view->title == "Building StormClip \"Live\"!", "unescaped title");
+	check(view->targets.size() == 3, "three targets parsed");
+	check(view->targets[0].status == "live" && view->targets[0].channelName == "FooStream", "twitch target");
+	check(view->targets[1].status == "error" && view->targets[1].error == "Check key", "kick error target");
+	check(!view->targets[2].saved && view->targets[2].channelName.empty(), "youtube unsaved target");
+
+	auto locked = stormclip::parseRestreamView(R"({"locked": true})");
+	check(locked.has_value() && locked->locked, "locked view parsed");
+
+	auto singleServer =
+		stormclip::parseRestreamView(R"({"server":"rtmp://main.stormclip.live/live","targets":[]})");
+	check(singleServer.has_value() && singleServer->servers.size() == 1 &&
+		      singleServer->servers[0].url == "rtmp://main.stormclip.live/live",
+	      "single server fallback populates servers list");
+
+	check(!stormclip::parseRestreamView("not json").has_value(), "malformed json rejected");
+	check(!stormclip::parseRestreamView("[]").has_value(), "array rejected for object");
+}
+
+void testParseRestreamKey()
+{
+	const std::string json = R"({
+		"server": "rtmp://ny.stormclip.live/live",
+		"key": {"id": "rs_xyz999", "createdAt": 1764600000000},
+		"streamKey": "rs_xyz999?pass=supersecretvalue",
+		"targets": []
+	})";
+	auto res = stormclip::parseRestreamKeyResult(json);
+	check(res.has_value(), "restream key result parses");
+	if (res) {
+		check(res->view.keyId == "rs_xyz999", "view key id");
+		check(res->streamKey == "rs_xyz999?pass=supersecretvalue", "streamKey extracted");
+	}
+	check(!stormclip::parseRestreamKeyResult(R"({"server":"rtmp://a/b"})").has_value(),
+	      "missing streamKey rejected");
+}
+
+void testParseLiveAndClip()
+{
+	const std::string liveJson = R"({
+		"recordings": [
+			{"id": "wait_kick_foo", "channel": "foo", "platform": "kick", "status": "queued", "waiting": true, "recordedSec": 0},
+			{"id": "rec_other", "channel": "other", "platform": "twitch", "status": "recording", "recordedSec": 120},
+			{"id": "rec_restream", "channel": "mychan", "platform": "kick", "status": "recording", "recordedSec": 90, "restream": {"key": "rs_abc"}}
+		]
+	})";
+	auto recs = stormclip::parseLiveRecordings(liveJson);
+	check(recs.has_value() && recs->size() == 3, "three recordings parsed");
+	if (recs) {
+		auto picked = stormclip::pickActiveRecording(*recs);
+		check(picked.has_value() && picked->id == "rec_restream", "prefers active restream recording");
+	}
+
+	std::vector<stormclip::LiveRecording> endedOnly = {
+		{"rec_1", "a", "kick", "ended", false, true, 600},
+		{"wait_1", "b", "twitch", "queued", true, false, 0},
+	};
+	check(!stormclip::pickActiveRecording(endedOnly).has_value(), "ignores ended and waiting recordings");
+
+	auto clip = stormclip::parseClipResult(R"({"jobId":"job_12345","view":{}})");
+	check(clip.has_value() && clip->jobId == "job_12345", "clip result jobId");
+	check(!stormclip::parseClipResult(R"({"error":"not ready"})").has_value(), "clip error rejected");
+	check(stormclip::parseErrorMessage(R"({"error":"Nothing has been recorded yet."})") ==
+		      "Nothing has been recorded yet.",
+	      "error message extracted");
+}
+
+void testServiceMatchingAndValidation()
+{
+	check(stormclip::isValidRtmpUrl("rtmp://ny.stormclip.live/live"), "valid rtmp url");
+	check(stormclip::isValidRtmpUrl("rtmps://ny.stormclip.live/live"), "valid rtmps url");
+	check(!stormclip::isValidRtmpUrl("https://stormclip.live/live"), "rejects https as rtmp");
+	check(!stormclip::isValidRtmpUrl("rtmp://ny.stormclip.live"), "rejects rtmp without path");
+	check(!stormclip::isValidRtmpUrl("rtmp://ny.stormclip.live/live bad"), "rejects whitespace in url");
+
+	check(stormclip::normalizeRtmpUrl("  RTMP://NY.StormClip.Live/live/ ") == "rtmp://ny.stormclip.live/live",
+	      "normalizes scheme, host, and trailing slash");
+
+	check(stormclip::extractRestreamKeyId("rs_abc123?pass=secret") == "rs_abc123", "extracts rs_ key id");
+	check(stormclip::extractRestreamKeyId("live_12345_twitchkey").empty(), "ignores non-restream key");
+	check(stormclip::extractRestreamKeyId("rs_abc123?pass=").empty(), "rejects empty pass");
+
+	stormclip::RestreamView view;
+	view.server = "rtmp://ny.stormclip.live/live";
+	view.servers = {{"New York", "rtmp://ny.stormclip.live/live"}, {"Singapore", "rtmp://sg.stormclip.live/live"}};
+	view.keyId = "rs_abc123";
+
+	check(stormclip::matchingServerName("rtmp://sg.stormclip.live/live/", view) == "Singapore",
+	      "matches Singapore edge");
+	check(stormclip::matchesRestreamService("rtmp_custom", "rtmp://sg.stormclip.live/live", "rs_abc123", view),
+	      "matches matching custom service");
+	check(!stormclip::matchesRestreamService("rtmp_common", "rtmp://sg.stormclip.live/live", "rs_abc123", view),
+	      "rejects non-custom service type");
+	check(!stormclip::matchesRestreamService("rtmp_custom", "rtmp://sg.stormclip.live/live", "rs_other", view),
+	      "rejects mismatched key id");
+	check(!stormclip::matchesRestreamService("rtmp_custom", "rtmp://live.twitch.tv/app", "rs_abc123", view),
+	      "rejects non-StormClip server");
+}
+
+void testBodiesApiKeyAndRedaction()
+{
+	check(stormclip::buildTitleBody("Line 1\n\"Quote\" \\") == R"({"title":"Line 1\n\"Quote\" \\"})",
+	      "title body JSON escaping");
+	check(stormclip::buildClipBody(1) == R"({"minutes":1})", "clip body 1m");
+	check(stormclip::buildClipBody(0) == R"({"minutes":1})", "clip body clamps min");
+	check(stormclip::buildClipBody(999) == R"({"minutes":60})", "clip body clamps max");
+
+	check(stormclip::isPlausibleApiKey("sck_abcdef123456.secret987654"), "accepts plausible API key");
+	check(!stormclip::isPlausibleApiKey("sck_nodot"), "rejects key without dot");
+	check(!stormclip::isPlausibleApiKey("not_a_key.12345"), "rejects wrong prefix");
+	check(!stormclip::isPlausibleApiKey("sck_abc.def ghi"), "rejects spaces in API key");
+
+	const std::string redacted =
+		stormclip::redactSecrets("auth Bearer sck_123456.abcdef and key rs_abc?pass=mysecret123 ok");
+	check(redacted.find("abcdef") == std::string::npos, "API key secret redacted");
+	check(redacted.find("mysecret123") == std::string::npos, "restream pass redacted");
+	check(redacted.find("sck_[redacted]") != std::string::npos, "API key marker present");
+	check(redacted.find("?pass=[redacted]") != std::string::npos, "pass marker present");
+}
+
+} // namespace
+
+int main()
+{
+	testParseRestreamView();
+	testParseRestreamKey();
+	testParseLiveAndClip();
+	testServiceMatchingAndValidation();
+	testBodiesApiKeyAndRedaction();
+	if (failed > 0) {
+		std::cerr << failed << " check(s) failed\n";
+		return EXIT_FAILURE;
+	}
+	std::cout << "all api-model checks passed\n";
+	return EXIT_SUCCESS;
+}

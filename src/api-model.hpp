@@ -1,0 +1,133 @@
+/*
+StormClip for OBS Studio
+Copyright (C) 2026 Mergestorm, Inc. <contact@mergestorm.ai>
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation; either version 2 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along
+with this program. If not, see <https://www.gnu.org/licenses/>
+*/
+
+// Pure StormClip API data types, JSON parsing/serialization, and Restream matching helpers.
+// Nothing here touches OBS or Qt, so it is tested standalone in tests/api-model-test.cpp.
+
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace stormclip {
+
+struct ServerChoice {
+	std::string name;
+	std::string url;
+};
+
+struct RestreamTarget {
+	std::string platform; // "twitch", "kick", "youtube"
+	std::string name;
+	bool saved = false;
+	bool on = false;
+	std::string status; // "", "starting", "live", "reconnecting", "error"
+	std::string error;
+	std::string channelName;
+};
+
+struct RestreamView {
+	bool locked = false;
+	std::string server;
+	std::vector<ServerChoice> servers;
+	std::string keyId;
+	bool relay = false;
+	bool live = false;
+	int64_t sinceMs = 0;
+	std::string video;
+	int kbps = 0;
+	std::string error;
+	std::string title;
+	std::vector<RestreamTarget> targets;
+};
+
+struct RestreamKeyResult {
+	RestreamView view;
+	std::string streamKey;
+};
+
+struct LiveRecording {
+	std::string id;
+	std::string channel;
+	std::string platform;
+	std::string status; // "queued", "starting", "recording", "ending", "ended"
+	bool waiting = false;
+	bool isRestream = false;
+	int recordedSec = 0;
+};
+
+struct ClipResult {
+	std::string jobId;
+};
+
+/** Parse GET /v1/restream JSON into RestreamView. Returns std::nullopt on malformed JSON. */
+std::optional<RestreamView> parseRestreamView(const std::string &json);
+
+/** Parse POST /v1/restream/key JSON into RestreamView + streamKey. */
+std::optional<RestreamKeyResult> parseRestreamKeyResult(const std::string &json);
+
+/** Parse GET /v1/live JSON into recordings list. */
+std::optional<std::vector<LiveRecording>> parseLiveRecordings(const std::string &json);
+
+/** Parse POST /v1/live/:id/clip JSON into ClipResult. */
+std::optional<ClipResult> parseClipResult(const std::string &json);
+
+/** Extract {"error": "..."} message from a StormClip API error body, or empty string if absent. */
+std::string parseErrorMessage(const std::string &json);
+
+/** Build JSON request bodies safely escaped for UTF-8 strings. */
+std::string buildTitleBody(const std::string &title);
+std::string buildClipBody(int minutes);
+
+/** Validate that a server URL is a safe rtmp:// or rtmps:// ingest URL with a path. */
+bool isValidRtmpUrl(const std::string &url);
+
+/** Normalize an RTMP URL for comparison (trim whitespace, lowercase scheme+host, strip trailing slash). */
+std::string normalizeRtmpUrl(const std::string &url);
+
+/**
+ * Extract the non-secret key id from a StormClip ingest stream key ("rs_<id>?pass=<secret>" -> "rs_<id>").
+ * Returns empty string if the key is not a StormClip Restream key.
+ */
+std::string extractRestreamKeyId(const std::string &streamKey);
+
+/**
+ * Find the server choice in `view` matching `obsServerUrl`, if any.
+ * Returns the server's friendly name (or "StormClip" when only `view.server` is present), or empty if no match.
+ */
+std::string matchingServerName(const std::string &obsServerUrl, const RestreamView &view);
+
+/**
+ * True when OBS's current rtmp_custom service points to one of `view`'s servers AND its key prefix matches
+ * `view.keyId`.
+ */
+bool matchesRestreamService(const std::string &serviceType, const std::string &obsServerUrl,
+			    const std::string &obsKeyId, const RestreamView &view);
+
+/** Pick the best active recording to clip from GET /v1/live (active restream recording first, then any active). */
+std::optional<LiveRecording> pickActiveRecording(const std::vector<LiveRecording> &recordings);
+
+/** Validate a StormClip API key format ("sck_<prefix>.<secret>", non-empty, no whitespace/control chars). */
+bool isPlausibleApiKey(const std::string &key);
+
+/** Redact StormClip API keys (`sck_...`) and Restream secrets (`?pass=...`) before logging. */
+std::string redactSecrets(const std::string &text);
+
+} // namespace stormclip

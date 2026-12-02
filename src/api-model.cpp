@@ -1,0 +1,708 @@
+/*
+StormClip for OBS Studio
+Copyright (C) 2026 Mergestorm, Inc. <contact@mergestorm.ai>
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation; either version 2 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along
+with this program. If not, see <https://www.gnu.org/licenses/>
+*/
+
+#include "api-model.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <map>
+#include <utility>
+#include <variant>
+
+namespace stormclip {
+
+namespace {
+
+struct JsonValue;
+using JsonObject = std::map<std::string, JsonValue>;
+using JsonArray = std::vector<JsonValue>;
+
+struct JsonValue {
+	using Storage = std::variant<std::nullptr_t, bool, double, std::string, JsonArray, JsonObject>;
+	Storage value = nullptr;
+
+	bool isNull() const { return std::holds_alternative<std::nullptr_t>(value); }
+	bool isBool() const { return std::holds_alternative<bool>(value); }
+	bool isNumber() const { return std::holds_alternative<double>(value); }
+	bool isString() const { return std::holds_alternative<std::string>(value); }
+	bool isArray() const { return std::holds_alternative<JsonArray>(value); }
+	bool isObject() const { return std::holds_alternative<JsonObject>(value); }
+
+	bool asBool(bool fallback = false) const { return isBool() ? std::get<bool>(value) : fallback; }
+	double asDouble(double fallback = 0.0) const { return isNumber() ? std::get<double>(value) : fallback; }
+	int64_t asInt64(int64_t fallback = 0) const
+	{
+		if (!isNumber())
+			return fallback;
+		const double d = std::get<double>(value);
+		if (!std::isfinite(d))
+			return fallback;
+		return static_cast<int64_t>(std::llround(d));
+	}
+	int asInt(int fallback = 0) const { return static_cast<int>(asInt64(fallback)); }
+	std::string asString(const std::string &fallback = {}) const
+	{
+		return isString() ? std::get<std::string>(value) : fallback;
+	}
+	const JsonArray *asArray() const { return isArray() ? &std::get<JsonArray>(value) : nullptr; }
+	const JsonObject *asObject() const { return isObject() ? &std::get<JsonObject>(value) : nullptr; }
+
+	const JsonValue *field(const std::string &key) const
+	{
+		const auto *obj = asObject();
+		if (!obj)
+			return nullptr;
+		const auto it = obj->find(key);
+		return it == obj->end() ? nullptr : &it->second;
+	}
+};
+
+constexpr int kMaxJsonDepth = 32;
+
+class JsonParser {
+public:
+	explicit JsonParser(const std::string &input) : src_(input) {}
+
+	std::optional<JsonValue> parse()
+	{
+		skipWs();
+		auto val = parseValue(0);
+		if (!val)
+			return std::nullopt;
+		skipWs();
+		if (pos_ != src_.size())
+			return std::nullopt;
+		return val;
+	}
+
+private:
+	void skipWs()
+	{
+		while (pos_ < src_.size() &&
+		       (src_[pos_] == ' ' || src_[pos_] == '\t' || src_[pos_] == '\r' || src_[pos_] == '\n'))
+			++pos_;
+	}
+
+	bool consume(const char *lit)
+	{
+		size_t i = 0;
+		while (lit[i] != '\0') {
+			if (pos_ + i >= src_.size() || src_[pos_ + i] != lit[i])
+				return false;
+			++i;
+		}
+		pos_ += i;
+		return true;
+	}
+
+	static void appendUtf8(std::string &out, uint32_t cp)
+	{
+		if (cp <= 0x7F) {
+			out.push_back(static_cast<char>(cp));
+		} else if (cp <= 0x7FF) {
+			out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
+			out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+		} else if (cp <= 0xFFFF) {
+			out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
+			out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+			out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+		} else if (cp <= 0x10FFFF) {
+			out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
+			out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+			out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+			out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+		}
+	}
+
+	bool parseHex4(uint32_t &out)
+	{
+		if (pos_ + 4 > src_.size())
+			return false;
+		uint32_t v = 0;
+		for (int i = 0; i < 4; ++i) {
+			const unsigned char c = static_cast<unsigned char>(src_[pos_++]);
+			v <<= 4;
+			if (c >= '0' && c <= '9')
+				v |= static_cast<uint32_t>(c - '0');
+			else if (c >= 'a' && c <= 'f')
+				v |= static_cast<uint32_t>(10 + c - 'a');
+			else if (c >= 'A' && c <= 'F')
+				v |= static_cast<uint32_t>(10 + c - 'A');
+			else
+				return false;
+		}
+		out = v;
+		return true;
+	}
+
+	std::optional<std::string> parseString()
+	{
+		if (pos_ >= src_.size() || src_[pos_] != '"')
+			return std::nullopt;
+		++pos_;
+		std::string out;
+		while (pos_ < src_.size()) {
+			const char c = src_[pos_++];
+			if (c == '"')
+				return out;
+			if (static_cast<unsigned char>(c) < 0x20)
+				return std::nullopt;
+			if (c != '\\') {
+				out.push_back(c);
+				continue;
+			}
+			if (pos_ >= src_.size())
+				return std::nullopt;
+			const char esc = src_[pos_++];
+			switch (esc) {
+			case '"':
+			case '\\':
+			case '/':
+				out.push_back(esc);
+				break;
+			case 'b':
+				out.push_back('\b');
+				break;
+			case 'f':
+				out.push_back('\f');
+				break;
+			case 'n':
+				out.push_back('\n');
+				break;
+			case 'r':
+				out.push_back('\r');
+				break;
+			case 't':
+				out.push_back('\t');
+				break;
+			case 'u': {
+				uint32_t cp = 0;
+				if (!parseHex4(cp))
+					return std::nullopt;
+				if (cp >= 0xD800 && cp <= 0xDBFF) {
+					if (pos_ + 2 > src_.size() || src_[pos_] != '\\' || src_[pos_ + 1] != 'u')
+						return std::nullopt;
+					pos_ += 2;
+					uint32_t low = 0;
+					if (!parseHex4(low) || low < 0xDC00 || low > 0xDFFF)
+						return std::nullopt;
+					cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+				}
+				appendUtf8(out, cp);
+				break;
+			}
+			default:
+				return std::nullopt;
+			}
+		}
+		return std::nullopt;
+	}
+
+	std::optional<JsonValue> parseNumber()
+	{
+		const size_t start = pos_;
+		if (pos_ < src_.size() && src_[pos_] == '-')
+			++pos_;
+		if (pos_ >= src_.size() || !std::isdigit(static_cast<unsigned char>(src_[pos_])))
+			return std::nullopt;
+		if (src_[pos_] == '0') {
+			++pos_;
+		} else {
+			while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_])))
+				++pos_;
+		}
+		if (pos_ < src_.size() && src_[pos_] == '.') {
+			++pos_;
+			if (pos_ >= src_.size() || !std::isdigit(static_cast<unsigned char>(src_[pos_])))
+				return std::nullopt;
+			while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_])))
+				++pos_;
+		}
+		if (pos_ < src_.size() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
+			++pos_;
+			if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-'))
+				++pos_;
+			if (pos_ >= src_.size() || !std::isdigit(static_cast<unsigned char>(src_[pos_])))
+				return std::nullopt;
+			while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_])))
+				++pos_;
+		}
+		const std::string token = src_.substr(start, pos_ - start);
+		char *endPtr = nullptr;
+		const double num = std::strtod(token.c_str(), &endPtr);
+		if (!endPtr || *endPtr != '\0' || !std::isfinite(num))
+			return std::nullopt;
+		return JsonValue{num};
+	}
+
+	std::optional<JsonValue> parseArray(int depth)
+	{
+		++pos_; // '['
+		JsonArray arr;
+		skipWs();
+		if (pos_ < src_.size() && src_[pos_] == ']') {
+			++pos_;
+			return JsonValue{std::move(arr)};
+		}
+		while (pos_ < src_.size()) {
+			auto elem = parseValue(depth + 1);
+			if (!elem)
+				return std::nullopt;
+			arr.push_back(std::move(*elem));
+			skipWs();
+			if (pos_ < src_.size() && src_[pos_] == ',') {
+				++pos_;
+				skipWs();
+				continue;
+			}
+			if (pos_ < src_.size() && src_[pos_] == ']') {
+				++pos_;
+				return JsonValue{std::move(arr)};
+			}
+			return std::nullopt;
+		}
+		return std::nullopt;
+	}
+
+	std::optional<JsonValue> parseObject(int depth)
+	{
+		++pos_; // '{'
+		JsonObject obj;
+		skipWs();
+		if (pos_ < src_.size() && src_[pos_] == '}') {
+			++pos_;
+			return JsonValue{std::move(obj)};
+		}
+		while (pos_ < src_.size()) {
+			auto key = parseString();
+			if (!key)
+				return std::nullopt;
+			skipWs();
+			if (pos_ >= src_.size() || src_[pos_] != ':')
+				return std::nullopt;
+			++pos_;
+			skipWs();
+			auto val = parseValue(depth + 1);
+			if (!val)
+				return std::nullopt;
+			obj.insert_or_assign(std::move(*key), std::move(*val));
+			skipWs();
+			if (pos_ < src_.size() && src_[pos_] == ',') {
+				++pos_;
+				skipWs();
+				continue;
+			}
+			if (pos_ < src_.size() && src_[pos_] == '}') {
+				++pos_;
+				return JsonValue{std::move(obj)};
+			}
+			return std::nullopt;
+		}
+		return std::nullopt;
+	}
+
+	std::optional<JsonValue> parseValue(int depth)
+	{
+		if (depth > kMaxJsonDepth || pos_ >= src_.size())
+			return std::nullopt;
+		skipWs();
+		if (pos_ >= src_.size())
+			return std::nullopt;
+		switch (src_[pos_]) {
+		case '{':
+			return parseObject(depth);
+		case '[':
+			return parseArray(depth);
+		case '"': {
+			auto s = parseString();
+			if (!s)
+				return std::nullopt;
+			return JsonValue{std::move(*s)};
+		}
+		case 't':
+			return consume("true") ? std::optional<JsonValue>(JsonValue{true}) : std::nullopt;
+		case 'f':
+			return consume("false") ? std::optional<JsonValue>(JsonValue{false}) : std::nullopt;
+		case 'n':
+			return consume("null") ? std::optional<JsonValue>(JsonValue{nullptr}) : std::nullopt;
+		default:
+			if (src_[pos_] == '-' || std::isdigit(static_cast<unsigned char>(src_[pos_])))
+				return parseNumber();
+			return std::nullopt;
+		}
+	}
+
+	const std::string &src_;
+	size_t pos_ = 0;
+};
+
+std::string jsonEscape(const std::string &raw)
+{
+	std::string out;
+	out.reserve(raw.size() + 2);
+	out.push_back('"');
+	for (unsigned char c : raw) {
+		switch (c) {
+		case '"':
+			out += "\\\"";
+			break;
+		case '\\':
+			out += "\\\\";
+			break;
+		case '\b':
+			out += "\\b";
+			break;
+		case '\f':
+			out += "\\f";
+			break;
+		case '\n':
+			out += "\\n";
+			break;
+		case '\r':
+			out += "\\r";
+			break;
+		case '\t':
+			out += "\\t";
+			break;
+		default:
+			if (c < 0x20) {
+				char buf[7];
+				const char *hex = "0123456789abcdef";
+				buf[0] = '\\';
+				buf[1] = 'u';
+				buf[2] = '0';
+				buf[3] = '0';
+				buf[4] = hex[(c >> 4) & 0xF];
+				buf[5] = hex[c & 0xF];
+				buf[6] = '\0';
+				out += buf;
+			} else {
+				out.push_back(static_cast<char>(c));
+			}
+			break;
+		}
+	}
+	out.push_back('"');
+	return out;
+}
+
+std::string trim(const std::string &s)
+{
+	size_t start = 0;
+	while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start])))
+		++start;
+	size_t end = s.size();
+	while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1])))
+		--end;
+	return s.substr(start, end - start);
+}
+
+RestreamView readRestreamObject(const JsonValue &root)
+{
+	RestreamView view;
+	if (const auto *locked = root.field("locked"); locked && locked->asBool()) {
+		view.locked = true;
+		return view;
+	}
+	if (const auto *server = root.field("server"))
+		view.server = server->asString();
+	if (const auto *servers = root.field("servers"); servers && servers->asArray()) {
+		for (const auto &entry : *servers->asArray()) {
+			const auto *name = entry.field("name");
+			const auto *url = entry.field("url");
+			if (name && url && !name->asString().empty() && isValidRtmpUrl(url->asString()))
+				view.servers.push_back({name->asString(), url->asString()});
+		}
+	}
+	if (view.servers.empty() && isValidRtmpUrl(view.server))
+		view.servers.push_back({"StormClip", view.server});
+
+	if (const auto *key = root.field("key"); key && key->isObject()) {
+		if (const auto *id = key->field("id"))
+			view.keyId = id->asString();
+	}
+	if (const auto *relay = root.field("relay"))
+		view.relay = relay->asBool();
+	if (const auto *live = root.field("live"))
+		view.live = live->asBool();
+	if (const auto *since = root.field("since"))
+		view.sinceMs = since->asInt64();
+	if (const auto *video = root.field("video"))
+		view.video = video->asString();
+	if (const auto *kbps = root.field("kbps"))
+		view.kbps = kbps->asInt();
+	if (const auto *err = root.field("error"))
+		view.error = err->asString();
+	if (const auto *title = root.field("title"))
+		view.title = title->asString();
+
+	if (const auto *targets = root.field("targets"); targets && targets->asArray()) {
+		for (const auto &item : *targets->asArray()) {
+			if (!item.isObject())
+				continue;
+			RestreamTarget t;
+			if (const auto *f = item.field("platform"))
+				t.platform = f->asString();
+			if (const auto *f = item.field("name"))
+				t.name = f->asString();
+			if (const auto *f = item.field("saved"))
+				t.saved = f->asBool();
+			if (const auto *f = item.field("on"))
+				t.on = f->asBool();
+			if (const auto *f = item.field("status"))
+				t.status = f->asString();
+			if (const auto *f = item.field("error"))
+				t.error = f->asString();
+			if (const auto *ch = item.field("channel"); ch && ch->isObject()) {
+				if (const auto *n = ch->field("name"))
+					t.channelName = n->asString();
+			}
+			if (!t.platform.empty())
+				view.targets.push_back(std::move(t));
+		}
+	}
+	return view;
+}
+
+bool isTokenChar(unsigned char c)
+{
+	return std::isalnum(c) || c == '_' || c == '-' || c == '.';
+}
+
+} // namespace
+
+std::optional<RestreamView> parseRestreamView(const std::string &json)
+{
+	auto parsed = JsonParser(json).parse();
+	if (!parsed || !parsed->isObject())
+		return std::nullopt;
+	return readRestreamObject(*parsed);
+}
+
+std::optional<RestreamKeyResult> parseRestreamKeyResult(const std::string &json)
+{
+	auto parsed = JsonParser(json).parse();
+	if (!parsed || !parsed->isObject())
+		return std::nullopt;
+	const auto *sk = parsed->field("streamKey");
+	if (!sk || !sk->isString() || sk->asString().empty())
+		return std::nullopt;
+	RestreamKeyResult result;
+	result.view = readRestreamObject(*parsed);
+	result.streamKey = sk->asString();
+	return result;
+}
+
+std::optional<std::vector<LiveRecording>> parseLiveRecordings(const std::string &json)
+{
+	auto parsed = JsonParser(json).parse();
+	if (!parsed || !parsed->isObject())
+		return std::nullopt;
+	const auto *recs = parsed->field("recordings");
+	if (!recs || !recs->asArray())
+		return std::nullopt;
+	std::vector<LiveRecording> out;
+	for (const auto &item : *recs->asArray()) {
+		if (!item.isObject())
+			continue;
+		LiveRecording r;
+		if (const auto *f = item.field("id"))
+			r.id = f->asString();
+		if (const auto *f = item.field("channel"))
+			r.channel = f->asString();
+		if (const auto *f = item.field("platform"))
+			r.platform = f->asString();
+		if (const auto *f = item.field("status"))
+			r.status = f->asString();
+		if (const auto *f = item.field("waiting"))
+			r.waiting = f->asBool();
+		if (const auto *f = item.field("recordedSec"))
+			r.recordedSec = f->asInt();
+		if (const auto *f = item.field("restream"); f && f->isObject())
+			r.isRestream = true;
+		if (!r.id.empty())
+			out.push_back(std::move(r));
+	}
+	return out;
+}
+
+std::optional<ClipResult> parseClipResult(const std::string &json)
+{
+	auto parsed = JsonParser(json).parse();
+	if (!parsed || !parsed->isObject())
+		return std::nullopt;
+	const auto *jobId = parsed->field("jobId");
+	if (!jobId || !jobId->isString() || jobId->asString().empty())
+		return std::nullopt;
+	return ClipResult{jobId->asString()};
+}
+
+std::string parseErrorMessage(const std::string &json)
+{
+	auto parsed = JsonParser(json).parse();
+	if (!parsed || !parsed->isObject())
+		return {};
+	const auto *err = parsed->field("error");
+	return (err && err->isString()) ? err->asString() : std::string{};
+}
+
+std::string buildTitleBody(const std::string &title)
+{
+	return "{\"title\":" + jsonEscape(title) + "}";
+}
+
+std::string buildClipBody(int minutes)
+{
+	const int clamped = std::max(1, std::min(minutes, 60));
+	return "{\"minutes\":" + std::to_string(clamped) + "}";
+}
+
+bool isValidRtmpUrl(const std::string &url)
+{
+	const std::string s = trim(url);
+	if (s.empty())
+		return false;
+	std::string lower = s;
+	for (char &c : lower)
+		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	size_t schemeEnd = 0;
+	if (lower.rfind("rtmp://", 0) == 0)
+		schemeEnd = 7;
+	else if (lower.rfind("rtmps://", 0) == 0)
+		schemeEnd = 8;
+	else
+		return false;
+
+	for (unsigned char c : s) {
+		if (std::isspace(c) || c < 0x20 || c == '"' || c == '\'' || c == '\\')
+			return false;
+	}
+	const size_t slash = s.find('/', schemeEnd);
+	if (slash == std::string::npos || slash == schemeEnd)
+		return false;
+	return slash + 1 < s.size();
+}
+
+std::string normalizeRtmpUrl(const std::string &url)
+{
+	std::string s = trim(url);
+	while (s.size() > 1 && s.back() == '/')
+		s.pop_back();
+	const size_t schemePos = s.find("://");
+	if (schemePos == std::string::npos)
+		return s;
+	const size_t hostStart = schemePos + 3;
+	const size_t pathStart = s.find('/', hostStart);
+	const size_t lowerEnd = pathStart == std::string::npos ? s.size() : pathStart;
+	for (size_t i = 0; i < lowerEnd; ++i)
+		s[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
+	return s;
+}
+
+std::string extractRestreamKeyId(const std::string &streamKey)
+{
+	const std::string s = trim(streamKey);
+	if (s.rfind("rs_", 0) != 0)
+		return {};
+	const size_t q = s.find("?pass=");
+	if (q == std::string::npos || q <= 3 || q + 6 >= s.size())
+		return {};
+	return s.substr(0, q);
+}
+
+std::string matchingServerName(const std::string &obsServerUrl, const RestreamView &view)
+{
+	const std::string norm = normalizeRtmpUrl(obsServerUrl);
+	if (norm.empty())
+		return {};
+	for (const auto &choice : view.servers) {
+		if (normalizeRtmpUrl(choice.url) == norm)
+			return choice.name;
+	}
+	if (!view.server.empty() && normalizeRtmpUrl(view.server) == norm)
+		return "StormClip";
+	return {};
+}
+
+bool matchesRestreamService(const std::string &serviceType, const std::string &obsServerUrl,
+			    const std::string &obsKeyId, const RestreamView &view)
+{
+	if (serviceType != "rtmp_custom")
+		return false;
+	if (view.keyId.empty() || obsKeyId.empty() || obsKeyId != view.keyId)
+		return false;
+	return !matchingServerName(obsServerUrl, view).empty();
+}
+
+std::optional<LiveRecording> pickActiveRecording(const std::vector<LiveRecording> &recordings)
+{
+	auto isActive = [](const LiveRecording &r) {
+		return !r.waiting && (r.status == "recording" || r.status == "starting");
+	};
+	for (const auto &r : recordings) {
+		if (isActive(r) && r.isRestream)
+			return r;
+	}
+	for (const auto &r : recordings) {
+		if (isActive(r))
+			return r;
+	}
+	return std::nullopt;
+}
+
+bool isPlausibleApiKey(const std::string &key)
+{
+	const std::string s = trim(key);
+	if (s.size() < 12 || s.size() > 256 || s.rfind("sck_", 0) != 0)
+		return false;
+	const size_t dot = s.find('.', 4);
+	if (dot == std::string::npos || dot == 4 || dot + 1 >= s.size())
+		return false;
+	for (unsigned char c : s) {
+		if (!isTokenChar(c))
+			return false;
+	}
+	return true;
+}
+
+std::string redactSecrets(const std::string &text)
+{
+	std::string out = text;
+	size_t pos = 0;
+	while ((pos = out.find("sck_", pos)) != std::string::npos) {
+		size_t end = pos + 4;
+		while (end < out.size() && isTokenChar(static_cast<unsigned char>(out[end])))
+			++end;
+		out.replace(pos, end - pos, "sck_[redacted]");
+		pos += 14;
+	}
+	pos = 0;
+	while ((pos = out.find("?pass=", pos)) != std::string::npos) {
+		size_t end = pos + 6;
+		while (end < out.size() && !std::isspace(static_cast<unsigned char>(out[end])) && out[end] != '"' &&
+		       out[end] != '\'' && out[end] != '&')
+			++end;
+		out.replace(pos, end - pos, "?pass=[redacted]");
+		pos += 16;
+	}
+	return out;
+}
+
+} // namespace stormclip

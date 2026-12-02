@@ -22,7 +22,11 @@ if(ENABLE_FRONTEND_API)
 endif()
 
 if(ENABLE_QT)
-  find_package(Qt6 COMPONENTS Widgets Core)
+  if(UNIX AND NOT APPLE)
+    find_package(Qt6 COMPONENTS Widgets Core Network)
+  else()
+    find_package(Qt6 COMPONENTS Widgets Core)
+  endif()
   # This Qt asks the linker for Apple's AGL framework, which the macOS 26 SDK and later no longer have.
   # Nothing here uses it, so it is taken off the list Qt hands on.
   if(APPLE AND TARGET WrapOpenGL::WrapOpenGL)
@@ -33,6 +37,9 @@ if(ENABLE_QT)
     endif()
   endif()
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE Qt6::Core Qt6::Widgets)
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE Qt6::Network)
+  endif()
   target_compile_options(
     ${CMAKE_PROJECT_NAME}
     PRIVATE $<$<C_COMPILER_ID:Clang,AppleClang>:-Wno-quoted-include-in-framework-header -Wno-comma>
@@ -46,16 +53,32 @@ endif()
 target_sources(
   ${CMAKE_PROJECT_NAME}
   PRIVATE
+    src/api-model.cpp
+    src/api-model.hpp
     src/dock.cpp
     src/dock.hpp
+    src/http.hpp
     src/plugin-main.cpp
     src/preset.cpp
     src/preset.hpp
+    src/secrets.hpp
     src/setup.cpp
     src/setup.hpp
     src/swap-label.cpp
     src/swap-label.hpp
 )
+
+if(APPLE)
+  enable_language(OBJCXX)
+  target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/http-macos.mm src/secrets-macos.mm)
+  set_source_files_properties(src/http-macos.mm src/secrets-macos.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE "-framework Foundation" "-framework Security")
+elseif(WIN32)
+  target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/http-win.cpp src/secrets-win.cpp)
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE winhttp advapi32)
+elseif(UNIX)
+  target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/http-qt.cpp src/secrets-linux.cpp)
+endif()
 target_compile_features(${CMAKE_PROJECT_NAME} PRIVATE cxx_std_17)
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
