@@ -729,13 +729,12 @@ std::optional<LiveRecording> pickActiveRecording(const std::vector<LiveRecording
 
 bool isPlausibleApiKey(const std::string &key)
 {
-	const std::string s = trim(key);
-	if (s.size() < 12 || s.size() > 256 || s.rfind("sck_", 0) != 0)
+	if (key.size() < 12 || key.size() > 256 || key.rfind("sck_", 0) != 0)
 		return false;
-	const size_t dot = s.find('.', 4);
-	if (dot == std::string::npos || dot == 4 || dot + 1 >= s.size())
+	const size_t dot = key.find('.', 4);
+	if (dot == std::string::npos || dot == 4 || dot + 1 >= key.size())
 		return false;
-	for (unsigned char c : s) {
+	for (unsigned char c : key) {
 		if (!isTokenChar(c))
 			return false;
 	}

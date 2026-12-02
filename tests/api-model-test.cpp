@@ -200,6 +200,7 @@ void testBodiesApiKeyAndRedaction()
 	check(!stormclip::isPlausibleApiKey("sck_nodot"), "rejects key without dot");
 	check(!stormclip::isPlausibleApiKey("not_a_key.12345"), "rejects wrong prefix");
 	check(!stormclip::isPlausibleApiKey("sck_abc.def ghi"), "rejects spaces in API key");
+	check(!stormclip::isPlausibleApiKey(" sck_abcdef123456.secret987654 "), "rejects padded API key");
 
 	const std::string redacted =
 		stormclip::redactSecrets("auth Bearer sck_123456.abcdef and key rs_abc?pass=mysecret123 ok");
