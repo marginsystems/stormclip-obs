@@ -27,6 +27,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <obs-module.h>
 #include <obs.hpp>
 #include <plugin-support.h>
+#include <util/config-file.h>
 
 #include <QCoreApplication>
 #include <QDesktopServices>
@@ -39,6 +40,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include <algorithm>
+#include <filesystem>
 #include <memory>
 #include <utility>
 
@@ -55,6 +58,63 @@ constexpr int kPollIdleMs = 45000;
 QString tr_(const char *key)
 {
 	return QString::fromUtf8(obs_module_text(key));
+}
+
+bool writePendingStormClipServiceFile(const std::string &serverUrl, const std::string &streamKey)
+{
+	if (!isValidRtmpUrl(serverUrl) || extractRestreamKeyId(streamKey).empty())
+		return false;
+	char *curPathRaw = obs_frontend_get_current_profile_path();
+	if (!curPathRaw || !*curPathRaw) {
+		bfree(curPathRaw);
+		return false;
+	}
+	const std::filesystem::path curDir = std::filesystem::u8path(curPathRaw);
+	bfree(curPathRaw);
+
+	char *curNameRaw = obs_frontend_get_current_profile();
+	const std::string curName = curNameRaw ? curNameRaw : "";
+	bfree(curNameRaw);
+
+	std::filesystem::path targetDir;
+	if (curName == kProfileName) {
+		targetDir = curDir;
+	} else {
+		const std::filesystem::path profilesRoot = curDir.parent_path();
+		std::error_code ec;
+		for (const auto &entry : std::filesystem::directory_iterator(profilesRoot, ec)) {
+			if (ec || !entry.is_directory(ec))
+				continue;
+			const std::filesystem::path iniPath = entry.path() / "basic.ini";
+			if (!std::filesystem::is_regular_file(iniPath, ec))
+				continue;
+			config_t *cfg = nullptr;
+			if (config_open(&cfg, iniPath.u8string().c_str(), CONFIG_OPEN_EXISTING) != CONFIG_SUCCESS ||
+			    !cfg)
+				continue;
+			const char *nameRaw = config_get_string(cfg, "General", "Name");
+			const std::string name = (nameRaw && *nameRaw) ? nameRaw : entry.path().filename().u8string();
+			config_close(cfg);
+			if (name == kProfileName) {
+				targetDir = entry.path();
+				break;
+			}
+		}
+	}
+	if (targetDir.empty())
+		return false;
+
+	OBSDataAutoRelease settings = obs_data_create();
+	OBSDataAutoRelease data = obs_data_create();
+	if (!settings || !data)
+		return false;
+	obs_data_set_string(settings, "server", serverUrl.c_str());
+	obs_data_set_string(settings, "key", streamKey.c_str());
+	obs_data_set_string(data, "type", "rtmp_custom");
+	obs_data_set_obj(data, "settings", settings);
+
+	const std::filesystem::path servicePath = targetDir / "service.json";
+	return obs_data_save_json_safe(data, servicePath.u8string().c_str(), "tmp", "bak");
 }
 
 struct ScopeReset {
@@ -543,9 +603,7 @@ void Dock::applyStyle()
 void Dock::prepareShutdown()
 {
 	if (pendingRestreamLink_.has_value()) {
-		if (!readCurrent().busy) {
-			applyRestreamService(pendingRestreamLink_->serverUrl, pendingRestreamLink_->streamKey);
-		}
+		writePendingStormClipServiceFile(pendingRestreamLink_->serverUrl, pendingRestreamLink_->streamKey);
 		std::fill(pendingRestreamLink_->streamKey.begin(), pendingRestreamLink_->streamKey.end(), '\0');
 		pendingRestreamLink_.reset();
 	}
