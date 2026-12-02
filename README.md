@@ -18,7 +18,7 @@ It adds a **StormClip** dock to OBS Studio with three cards:
 | Audio | 160 kbps on the stream's track |
 
 2. **StormClip account & Restream ingest:** connect your StormClip account using an API key (`sck_...` from Dashboard → Integrations → API keys, stored in your macOS Keychain or Windows Credential Manager; on Ubuntu it is stored in a user-only (0600) file named `api-key` in OBS's module config folder, not in a keychain), see live Restream relay & Twitch/Kick/YouTube destination status, pick your nearest StormClip edge server, link OBS to StormClip Restream in one click, and update your stream title directly from OBS.
-3. **Instant live clip & OBS hotkey:** trigger a clip of the last `1m`, `2m`, or `5m` of your live StormClip recording right from the dock or by binding **StormClip: Clip Last Minute** in **OBS Settings → Hotkeys**.
+3. **Instant live clip & OBS hotkey:** trigger a clip of the last `1m`, `2m`, or `5m` of your live StormClip recording right from the dock (the dock offers all three durations). The **StormClip: Clip Last Minute** hotkey in **OBS Settings → Hotkeys** is fixed at `1m` and has no duration choice.
 
 Your own profile is never changed. Where the stream goes, your scenes and your audio setup carry over to the new profile as they are. To go back, pick your old profile in OBS's Profile menu.
 
