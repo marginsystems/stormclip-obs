@@ -16,16 +16,29 @@ You should have received a copy of the GNU General Public License along
 with this program. If not, see <https://www.gnu.org/licenses/>
 */
 
-// The StormClip dock: whether OBS is set to stream with the preset, and the one button that sets it.
+// The StormClip dock: stream preset card, StormClip account & Restream ingest controls,
+// and instant live-clip trigger (also bound to an OBS hotkey).
 
 #pragma once
 
+#include "api-model.hpp"
+
+#include <QComboBox>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
 #include <QPointer>
 #include <QPushButton>
 #include <QTimer>
 #include <QWidget>
 
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace stormclip {
 
@@ -39,30 +52,100 @@ class Dock : public QWidget {
 
 public:
 	explicit Dock(QWidget *parent = nullptr);
+	~Dock() override;
 
-	/** Stop timers and block further frontend calls when OBS begins exiting. */
+	/** Stop timers, cancel async callbacks, and block further frontend calls when OBS begins exiting. */
 	void prepareShutdown();
 
 public slots:
-	/** Read OBS again: the profile, the encoder, whether something is running. */
+	/** Read OBS again: the profile, encoder, streaming service, and busy state. */
 	void refresh();
+	/** Load saved account credentials (skipped in offline self-test mode) and poll StormClip. */
+	void loadAccount();
+	/** Refresh StormClip Restream and live recording state from the API. */
+	void syncCloud();
+	/** Trigger a live clip of the last N minutes (called from both the dock button and the OBS hotkey). */
+	void clipLastMinute();
 	/**
-	 * Press the button once and write what happened to OBS's log. Run with STORMCLIP_SELFTEST armed
-	 * (scripts/selftest-macos.sh), so the whole path is checked in a real OBS without a person clicking.
+	 * Press the preset button once and write what happened to OBS's log. Run with STORMCLIP_SELFTEST armed
+	 * (scripts/selftest-macos.sh / Test-Windows.ps1), so the whole path is checked in a real OBS.
 	 */
 	void selfTest();
 
 private slots:
 	void apply();
+	void connectAccount();
+	void disconnectAccount();
+	void linkRestream();
+	void saveStreamTitle();
+	void onServerSelectionChanged();
 
 private:
+	void applyStyle();
+	void updateHeaderBadge();
+	void updateAccountUi();
+	void updateRestreamUi();
+	void updateClipUi();
+	void updatePollInterval();
+	void setClipMinutes(int minutes);
+	void fetchLiveRecordings();
+	std::string apiBaseUrl() const;
+
+	std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+	uint64_t generation_ = 0;
+
+	// Header
+	QLabel *headerBadge_ = nullptr;
+	QPushButton *refreshBtn_ = nullptr;
+
+	// Preset card
+	QLabel *presetBadge_ = nullptr;
 	SwapLabel *status_ = nullptr;
 	SwapLabel *detail_ = nullptr;
 	SwapLabel *note_ = nullptr;
 	QPushButton *button_ = nullptr;
+
+	// Account & Restream card
+	QWidget *connectPane_ = nullptr;
+	QLineEdit *apiKeyInput_ = nullptr;
+	QPushButton *connectBtn_ = nullptr;
+	QWidget *connectedPane_ = nullptr;
+	QPushButton *disconnectBtn_ = nullptr;
+	SwapLabel *restreamStatus_ = nullptr;
+	QWidget *targetsRow_ = nullptr;
+	QHBoxLayout *targetsLayout_ = nullptr;
+	QWidget *restreamControls_ = nullptr;
+	QComboBox *serverCombo_ = nullptr;
+	QPushButton *linkRestreamBtn_ = nullptr;
+	QLabel *linkedLabel_ = nullptr;
+	QWidget *titleRow_ = nullptr;
+	QLineEdit *titleInput_ = nullptr;
+	QPushButton *setTitleBtn_ = nullptr;
+	SwapLabel *accountNote_ = nullptr;
+
+	// Live Clip card
+	QFrame *clipCard_ = nullptr;
+	QPushButton *clipMin1Btn_ = nullptr;
+	QPushButton *clipMin2Btn_ = nullptr;
+	QPushButton *clipMin5Btn_ = nullptr;
+	QPushButton *clipBtn_ = nullptr;
+	SwapLabel *clipNote_ = nullptr;
+
+	QPointer<QTimer> pollTimer_;
 	QPointer<QTimer> selfTestTimer_;
+
 	std::string lastProfile_;
+	std::string apiKey_;
+	std::optional<RestreamView> restreamView_;
+	std::optional<LiveRecording> activeRecording_;
+	bool titleEdited_ = false;
+	int clipMinutes_ = 1;
+
 	bool applying_ = false;
+	bool connecting_ = false;
+	bool linkingRestream_ = false;
+	bool savingTitle_ = false;
+	bool clipping_ = false;
 	bool pendingRestart_ = false;
 	bool shuttingDown_ = false;
 };
