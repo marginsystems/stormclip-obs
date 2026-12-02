@@ -2,11 +2,11 @@
 
 A plugin that connects OBS Studio to [StormClip](https://stormclip.live), the service that turns a stream into captioned vertical clips. It is made by Mergestorm, Inc. It is a third-party plugin and is not affiliated with or endorsed by the OBS Project.
 
-## What it does today (0.1.0)
+## What it does today (0.2.0)
 
-It adds a **StormClip** dock to OBS with one button, **Use StormClip settings**.
+It adds a **StormClip** dock to OBS Studio with three cards:
 
-The button makes a profile named `StormClip`, as a copy of the profile you are using, and sets it to stream settings that Twitch, Kick and YouTube all accept:
+1. **Stream preset:** one click (**Use StormClip settings**) makes a profile named `StormClip` as a copy of the profile you are using, and sets stream settings that Twitch, Kick and YouTube all accept:
 
 | Setting | Value |
 | --- | --- |
@@ -17,15 +17,16 @@ The button makes a profile named `StormClip`, as a copy of the profile you are u
 | Output size | Your output size, scaled down to 1080p when it is larger |
 | Audio | 160 kbps on the stream's track |
 
+2. **StormClip account & Restream ingest:** connect your StormClip account using an API key (`sck_...` from Dashboard → Integrations → API keys, stored in your macOS Keychain or Windows Credential Manager; on Ubuntu it is stored in a user-only (0600) file named `api-key` in OBS's module config folder, not in a keychain), see live Restream relay & Twitch/Kick/YouTube destination status, pick your nearest StormClip edge server, link OBS to StormClip Restream in one click, and update your stream title directly from OBS.
+3. **Instant live clip & OBS hotkey:** trigger a clip of the last `1m`, `2m`, or `5m` of your live StormClip recording right from the dock (the dock offers all three durations). The **StormClip: Clip Last Minute** hotkey in **OBS Settings → Hotkeys** is fixed at `1m` and has no duration choice.
+
 Your own profile is never changed. Where the stream goes, your scenes and your audio setup carry over to the new profile as they are. To go back, pick your old profile in OBS's Profile menu.
 
 The dock appears at the right side of OBS the first time the plugin runs. After that it is wherever you leave it; if you close it, it is in the Docks menu.
 
 ## What is planned
 
-- Connect your StormClip account from the dock, with no server address or stream key to paste.
-- Send the stream to the nearest StormClip ingest.
-- A hotkey that clips the last minute.
+- One-click browser sign-in from the dock (no API key copy-paste).
 - Tell StormClip where your camera sits in the scene, so clips are framed without guessing.
 - Send the game and the camera as separate pictures, so a clip can show the whole game and a sharp camera.
 

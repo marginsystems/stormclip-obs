@@ -12,3 +12,7 @@ enable_testing()
 add_executable(preset-test preset-test.cpp ../src/preset.cpp)
 target_include_directories(preset-test PRIVATE ../src)
 add_test(NAME preset COMMAND preset-test)
+
+add_executable(api-model-test api-model-test.cpp ../src/api-model.cpp)
+target_include_directories(api-model-test PRIVATE ../src)
+add_test(NAME api-model COMMAND api-model-test)
