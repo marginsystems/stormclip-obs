@@ -60,14 +60,12 @@ QString tr_(const char *key)
 	return QString::fromUtf8(obs_module_text(key));
 }
 
-bool writePendingStormClipServiceFile(const std::string &serverUrl, const std::string &streamKey)
+std::filesystem::path findStormClipProfileDir()
 {
-	if (!isValidRtmpUrl(serverUrl) || extractRestreamKeyId(streamKey).empty())
-		return false;
 	char *curPathRaw = obs_frontend_get_current_profile_path();
 	if (!curPathRaw || !*curPathRaw) {
 		bfree(curPathRaw);
-		return false;
+		return {};
 	}
 	const std::filesystem::path curDir = std::filesystem::u8path(curPathRaw);
 	bfree(curPathRaw);
@@ -76,32 +74,33 @@ bool writePendingStormClipServiceFile(const std::string &serverUrl, const std::s
 	const std::string curName = curNameRaw ? curNameRaw : "";
 	bfree(curNameRaw);
 
-	std::filesystem::path targetDir;
-	if (curName == kProfileName) {
-		targetDir = curDir;
-	} else {
-		const std::filesystem::path profilesRoot = curDir.parent_path();
-		std::error_code ec;
-		for (const auto &entry : std::filesystem::directory_iterator(profilesRoot, ec)) {
-			if (ec || !entry.is_directory(ec))
-				continue;
-			const std::filesystem::path iniPath = entry.path() / "basic.ini";
-			if (!std::filesystem::is_regular_file(iniPath, ec))
-				continue;
-			config_t *cfg = nullptr;
-			if (config_open(&cfg, iniPath.u8string().c_str(), CONFIG_OPEN_EXISTING) != CONFIG_SUCCESS ||
-			    !cfg)
-				continue;
-			const char *nameRaw = config_get_string(cfg, "General", "Name");
-			const std::string name = (nameRaw && *nameRaw) ? nameRaw : entry.path().filename().u8string();
-			config_close(cfg);
-			if (name == kProfileName) {
-				targetDir = entry.path();
-				break;
-			}
-		}
+	if (curName == kProfileName)
+		return curDir;
+
+	const std::filesystem::path profilesRoot = curDir.parent_path();
+	std::error_code ec;
+	for (const auto &entry : std::filesystem::directory_iterator(profilesRoot, ec)) {
+		if (ec || !entry.is_directory(ec))
+			continue;
+		const std::filesystem::path iniPath = entry.path() / "basic.ini";
+		if (!std::filesystem::is_regular_file(iniPath, ec))
+			continue;
+		config_t *cfg = nullptr;
+		if (config_open(&cfg, iniPath.u8string().c_str(), CONFIG_OPEN_EXISTING) != CONFIG_SUCCESS || !cfg)
+			continue;
+		const char *nameRaw = config_get_string(cfg, "General", "Name");
+		const std::string name = (nameRaw && *nameRaw) ? nameRaw : entry.path().filename().u8string();
+		config_close(cfg);
+		if (name == kProfileName)
+			return entry.path();
 	}
-	if (targetDir.empty())
+	return {};
+}
+
+bool writeStormClipServiceFileAt(const std::filesystem::path &targetDir, const std::string &serverUrl,
+				 const std::string &streamKey)
+{
+	if (targetDir.empty() || !isValidRtmpUrl(serverUrl) || extractRestreamKeyId(streamKey).empty())
 		return false;
 
 	OBSDataAutoRelease settings = obs_data_create();
@@ -115,6 +114,11 @@ bool writePendingStormClipServiceFile(const std::string &serverUrl, const std::s
 
 	const std::filesystem::path servicePath = targetDir / "service.json";
 	return obs_data_save_json_safe(data, servicePath.u8string().c_str(), "tmp", "bak");
+}
+
+bool writePendingStormClipServiceFile(const std::string &serverUrl, const std::string &streamKey)
+{
+	return writeStormClipServiceFileAt(findStormClipProfileDir(), serverUrl, streamKey);
 }
 
 bool ensureStormClipProfileActive()
@@ -1342,6 +1346,7 @@ void Dock::linkRestream()
 	accountNote_->setText(QString());
 	onServerSelectionChanged();
 
+	const std::filesystem::path stormClipDir = findStormClipProfileDir();
 	const uint64_t gen = generation_;
 	QPointer<Dock> self(this);
 	auto alive = alive_;
@@ -1350,14 +1355,25 @@ void Dock::linkRestream()
 	req.url = apiBaseUrl() + "/v1/restream/key";
 	req.bearerToken = apiKey_;
 
-	httpSend(std::move(req), [self, alive, gen, serverUrl, serverName](HttpResponse resp) {
-		if (!alive->load())
+	httpSend(std::move(req), [self, alive, gen, serverUrl, serverName, stormClipDir](HttpResponse resp) {
+		if (!alive->load()) {
+			if (resp.error.empty() && (resp.status == 201 || resp.status == 200)) {
+				if (auto parsed = parseRestreamKeyResult(resp.body))
+					writeStormClipServiceFileAt(stormClipDir, serverUrl, parsed->streamKey);
+			}
 			return;
+		}
 		QMetaObject::invokeMethod(
 			qApp,
-			[self, alive, gen, serverUrl, serverName, resp = std::move(resp)]() {
-				if (!self || !alive->load() || self->shuttingDown_)
+			[self, alive, gen, serverUrl, serverName, stormClipDir, resp = std::move(resp)]() {
+				if (!self || !alive->load() || self->shuttingDown_) {
+					if (resp.error.empty() && (resp.status == 201 || resp.status == 200)) {
+						if (auto parsed = parseRestreamKeyResult(resp.body))
+							writeStormClipServiceFileAt(stormClipDir, serverUrl,
+										    parsed->streamKey);
+					}
 					return;
+				}
 				if (self->generation_ != gen) {
 					if (resp.error.empty() && (resp.status == 201 || resp.status == 200)) {
 						if (auto parsed = parseRestreamKeyResult(resp.body)) {
