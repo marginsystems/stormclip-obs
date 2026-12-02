@@ -117,6 +117,39 @@ bool writePendingStormClipServiceFile(const std::string &serverUrl, const std::s
 	return obs_data_save_json_safe(data, servicePath.u8string().c_str(), "tmp", "bak");
 }
 
+bool ensureStormClipProfileActive()
+{
+	char *curNameRaw = obs_frontend_get_current_profile();
+	const std::string before = curNameRaw ? curNameRaw : "";
+	bfree(curNameRaw);
+	if (before == kProfileName)
+		return true;
+
+	bool exists = false;
+	char **list = obs_frontend_get_profiles();
+	for (char **name = list; name && *name; ++name) {
+		if (std::string(*name) == kProfileName) {
+			exists = true;
+			break;
+		}
+	}
+	bfree(list);
+
+	if (exists)
+		obs_frontend_set_current_profile(kProfileName);
+	else
+		obs_frontend_duplicate_profile(kProfileName);
+
+	char *afterRaw = obs_frontend_get_current_profile();
+	const std::string after = afterRaw ? afterRaw : "";
+	bfree(afterRaw);
+	if (after == kProfileName)
+		return true;
+	if (!before.empty() && after != before)
+		obs_frontend_set_current_profile(before.c_str());
+	return false;
+}
+
 struct ScopeReset {
 	bool &flag;
 	~ScopeReset() { flag = false; }
@@ -418,6 +451,10 @@ Dock::~Dock()
 	alive_->store(false);
 	std::fill(apiKey_.begin(), apiKey_.end(), '\0');
 	apiKey_.clear();
+	if (pendingRestreamLink_.has_value()) {
+		std::fill(pendingRestreamLink_->streamKey.begin(), pendingRestreamLink_->streamKey.end(), '\0');
+		pendingRestreamLink_.reset();
+	}
 }
 
 void Dock::applyStyle()
@@ -603,9 +640,15 @@ void Dock::applyStyle()
 void Dock::prepareShutdown()
 {
 	if (pendingRestreamLink_.has_value()) {
-		writePendingStormClipServiceFile(pendingRestreamLink_->serverUrl, pendingRestreamLink_->streamKey);
-		std::fill(pendingRestreamLink_->streamKey.begin(), pendingRestreamLink_->streamKey.end(), '\0');
-		pendingRestreamLink_.reset();
+		const bool saved = pendingRestreamLink_->persistedOnDisk ||
+				   writePendingStormClipServiceFile(pendingRestreamLink_->serverUrl,
+								    pendingRestreamLink_->streamKey);
+		if (saved) {
+			std::fill(pendingRestreamLink_->streamKey.begin(), pendingRestreamLink_->streamKey.end(), '\0');
+			pendingRestreamLink_.reset();
+		} else {
+			obs_log(LOG_WARNING, "could not save pending Restream key to StormClip service.json on exit");
+		}
 	}
 	shuttingDown_ = true;
 	alive_->store(false);
@@ -1222,6 +1265,7 @@ void Dock::linkRestream()
 		if (out == ServiceOutcome::Busy) {
 			pending.serverUrl = serverUrl;
 			pending.serverName = serverName;
+			pending.persistedOnDisk = writePendingStormClipServiceFile(serverUrl, pending.streamKey);
 			pendingRestreamLink_ = std::move(pending);
 			accountNote_->setText(tr_("Dock.Busy"));
 		} else {
@@ -1231,11 +1275,16 @@ void Dock::linkRestream()
 		return;
 	}
 
+	// Ensure the StormClip profile exists and is active before inspecting its service or rotating the key.
+	if (!ensureStormClipProfileActive()) {
+		accountNote_->setText(tr_("Dock.RestreamFailed"));
+		return;
+	}
+
 	// If OBS's StormClip profile already holds the matching Restream key, just switch the edge server URL
 	// without rotating the user's ingest key.
 	const CurrentService svc = readCurrentService();
-	if (current.profile == kProfileName &&
-	    matchesRestreamService(svc.type, svc.server, svc.keyId, *restreamView_)) {
+	if (matchesRestreamService(svc.type, svc.server, svc.keyId, *restreamView_)) {
 		const ServiceOutcome out = applyRestreamService(serverUrl, {});
 		if (out == ServiceOutcome::Applied) {
 			accountNote_->setText(tr_("Dock.RestreamLinkedNote").arg(serverName));
@@ -1297,8 +1346,10 @@ void Dock::linkRestream()
 							std::fill(self->pendingRestreamLink_->streamKey.begin(),
 								  self->pendingRestreamLink_->streamKey.end(), '\0');
 						}
-						self->pendingRestreamLink_ =
-							PendingRestreamLink{serverUrl, parsed->streamKey, serverName};
+						const bool persisted =
+							writePendingStormClipServiceFile(serverUrl, parsed->streamKey);
+						self->pendingRestreamLink_ = PendingRestreamLink{
+							serverUrl, parsed->streamKey, serverName, persisted};
 						self->accountNote_->setText(tr_("Dock.Busy"));
 					} else {
 						self->accountNote_->setText(tr_("Dock.RestreamFailed"));

@@ -142,6 +142,7 @@ private:
 		std::string serverUrl;
 		std::string streamKey;
 		QString serverName;
+		bool persistedOnDisk = false;
 	};
 
 	std::string lastProfile_;
