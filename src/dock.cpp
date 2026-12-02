@@ -797,6 +797,7 @@ void Dock::updateAccountUi()
 	connectPane_->setVisible(!canDisconnect);
 	connectedPane_->setVisible(canDisconnect);
 	disconnectBtn_->setVisible(canDisconnect);
+	disconnectBtn_->setEnabled(!linkingRestream_);
 	refreshBtn_->setVisible(signedIn);
 	clipCard_->setVisible(signedIn);
 	connectBtn_->setEnabled(!connecting_);
@@ -1172,7 +1173,7 @@ void Dock::handleAuthRejected()
 
 void Dock::disconnectAccount()
 {
-	if (shuttingDown_)
+	if (shuttingDown_ || linkingRestream_)
 		return;
 	if (!clearApiKey()) {
 		accountNote_->setText(tr_("Dock.DisconnectFailed"));
@@ -1337,6 +1338,7 @@ void Dock::linkRestream()
 
 	// Otherwise ask StormClip for an ingest key and configure OBS's StormClip profile in one step.
 	linkingRestream_ = true;
+	disconnectBtn_->setEnabled(false);
 	accountNote_->setText(QString());
 	onServerSelectionChanged();
 
@@ -1354,9 +1356,34 @@ void Dock::linkRestream()
 		QMetaObject::invokeMethod(
 			qApp,
 			[self, alive, gen, serverUrl, serverName, resp = std::move(resp)]() {
-				if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen)
+				if (!self || !alive->load() || self->shuttingDown_)
 					return;
+				if (self->generation_ != gen) {
+					if (resp.error.empty() && (resp.status == 201 || resp.status == 200)) {
+						if (auto parsed = parseRestreamKeyResult(resp.body)) {
+							const ServiceOutcome out =
+								applyRestreamService(serverUrl, parsed->streamKey);
+							if (out == ServiceOutcome::Busy ||
+							    out == ServiceOutcome::Failed) {
+								const bool persisted = writePendingStormClipServiceFile(
+									serverUrl, parsed->streamKey);
+								if (self->pendingRestreamLink_.has_value()) {
+									std::fill(self->pendingRestreamLink_->streamKey
+											  .begin(),
+										  self->pendingRestreamLink_->streamKey
+											  .end(),
+										  '\0');
+								}
+								self->pendingRestreamLink_ = PendingRestreamLink{
+									serverUrl, parsed->streamKey, serverName,
+									persisted};
+							}
+						}
+					}
+					return;
+				}
 				self->linkingRestream_ = false;
+				self->disconnectBtn_->setEnabled(true);
 				if (!resp.error.empty()) {
 					self->accountNote_->setText(
 						tr_("Dock.NetworkFailed").arg(QString::fromStdString(resp.error)));
