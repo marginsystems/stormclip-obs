@@ -184,6 +184,12 @@ void testServiceMatchingAndValidation()
 
 	check(stormclip::normalizeRtmpUrl("  RTMP://NY.StormClip.Live/live/ ") == "rtmp://ny.stormclip.live/live",
 	      "normalizes scheme, host, and trailing slash");
+	check(stormclip::normalizeRtmpUrl("rtmp://ny.stormclip.live/live?token=x/") ==
+		      "rtmp://ny.stormclip.live/live?token=x/",
+	      "preserves trailing slash inside query string");
+	check(stormclip::normalizeRtmpUrl("rtmp://ny.stormclip.live/live/?token=x/") ==
+		      "rtmp://ny.stormclip.live/live?token=x/",
+	      "strips trailing path slash before query while preserving query slash");
 
 	check(stormclip::extractRestreamKeyId("rs_abc123?pass=secret") == "rs_abc123", "extracts rs_ key id");
 	check(stormclip::extractRestreamKeyId(" rs_abc123?pass=secret ").empty(), "rejects padded restream key");

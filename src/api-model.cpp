@@ -807,16 +807,23 @@ bool isValidRtmpUrl(const std::string &url)
 std::string normalizeRtmpUrl(const std::string &url)
 {
 	std::string s = trim(url);
-	while (s.size() > 1 && s.back() == '/')
-		s.pop_back();
 	const size_t schemePos = s.find("://");
 	if (schemePos == std::string::npos)
 		return s;
 	const size_t hostStart = schemePos + 3;
-	const size_t pathStart = s.find('/', hostStart);
-	const size_t lowerEnd = pathStart == std::string::npos ? s.size() : pathStart;
+	const size_t authorityEnd = s.find_first_of("/?#", hostStart);
+	const size_t lowerEnd = authorityEnd == std::string::npos ? s.size() : authorityEnd;
 	for (size_t i = 0; i < lowerEnd; ++i)
 		s[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
+	if (authorityEnd != std::string::npos && s[authorityEnd] == '/') {
+		const size_t suffixPos = s.find_first_of("?#", authorityEnd);
+		const size_t pathEnd = suffixPos == std::string::npos ? s.size() : suffixPos;
+		size_t trimmedPathEnd = pathEnd;
+		while (trimmedPathEnd > authorityEnd + 1 && s[trimmedPathEnd - 1] == '/')
+			--trimmedPathEnd;
+		if (trimmedPathEnd < pathEnd)
+			s.erase(trimmedPathEnd, pathEnd - trimmedPathEnd);
+	}
 	return s;
 }
 
