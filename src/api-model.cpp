@@ -23,7 +23,9 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <locale>
 #include <map>
+#include <sstream>
 #include <utility>
 #include <variant>
 
@@ -216,6 +218,8 @@ private:
 					if (!parseHex4(low) || low < 0xDC00 || low > 0xDFFF)
 						return std::nullopt;
 					cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+				} else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+					return std::nullopt;
 				}
 				appendUtf8(out, cp);
 				break;
@@ -257,9 +261,11 @@ private:
 				++pos_;
 		}
 		const std::string token = src_.substr(start, pos_ - start);
-		char *endPtr = nullptr;
-		const double num = std::strtod(token.c_str(), &endPtr);
-		if (!endPtr || *endPtr != '\0' || !std::isfinite(num))
+		std::istringstream iss(token);
+		iss.imbue(std::locale::classic());
+		double num = 0.0;
+		iss >> num;
+		if (iss.fail() || !iss.eof() || !std::isfinite(num))
 			return std::nullopt;
 		return JsonValue{num};
 	}
@@ -627,17 +633,21 @@ bool isValidHostname(const std::string &host)
 {
 	if (host.empty() || host.size() > 253 || host.front() == '.' || host.back() == '.')
 		return false;
-	bool prevDot = false;
-	for (unsigned char c : host) {
-		if (c == '.') {
-			if (prevDot)
-				return false;
-			prevDot = true;
-		} else if (std::isalnum(c) || c == '-') {
-			prevDot = false;
-		} else {
+	size_t labelStart = 0;
+	while (labelStart < host.size()) {
+		const size_t dot = host.find('.', labelStart);
+		const size_t labelEnd = dot == std::string::npos ? host.size() : dot;
+		const size_t len = labelEnd - labelStart;
+		if (len == 0 || len > 63 || host[labelStart] == '-' || host[labelEnd - 1] == '-')
 			return false;
+		for (size_t i = labelStart; i < labelEnd; ++i) {
+			const unsigned char c = static_cast<unsigned char>(host[i]);
+			if (!std::isalnum(c) && c != '-')
+				return false;
 		}
+		if (dot == std::string::npos)
+			break;
+		labelStart = dot + 1;
 	}
 	return true;
 }

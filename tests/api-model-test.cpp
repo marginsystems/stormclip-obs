@@ -86,6 +86,7 @@ void testParseRestreamView()
 
 	check(!stormclip::parseRestreamView("not json").has_value(), "malformed json rejected");
 	check(!stormclip::parseRestreamView("[]").has_value(), "array rejected for object");
+	check(!stormclip::parseRestreamView(R"({"title":"\uDC00"})").has_value(), "unpaired low surrogate rejected");
 
 	auto hugeNums =
 		stormclip::parseRestreamView(R"({"server":"rtmp://a/b","since":1e100,"kbps":1e30,"targets":[]})");
@@ -168,6 +169,8 @@ void testServiceMatchingAndValidation()
 	check(!stormclip::isValidRtmpUrl("rtmp://ny.stormclip.live:abc/live"), "rejects non-numeric port");
 	check(stormclip::isValidRtmpUrl("rtmp://ny.stormclip.live:1935/live"), "allows explicit valid rtmp port");
 	check(!stormclip::isValidRtmpUrl("rtmp://[not-an-ip]/live"), "rejects malformed bracketed IP literal");
+	check(!stormclip::isValidRtmpUrl("rtmp://-edge.stormclip.live/live"), "rejects leading hyphen DNS label");
+	check(!stormclip::isValidRtmpUrl("rtmp://edge-.stormclip.live/live"), "rejects trailing hyphen DNS label");
 	check(stormclip::isValidRtmpUrl("rtmp://[2001:db8::1]:1935/live"), "allows valid IPv6 literal with port");
 
 	check(stormclip::normalizeRtmpUrl("  RTMP://NY.StormClip.Live/live/ ") == "rtmp://ny.stormclip.live/live",
