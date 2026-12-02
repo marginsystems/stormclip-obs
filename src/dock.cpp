@@ -686,9 +686,14 @@ void Dock::refresh()
 		if (out == ServiceOutcome::Applied) {
 			std::fill(pending.streamKey.begin(), pending.streamKey.end(), '\0');
 			accountNote_->setText(tr_("Dock.RestreamLinkedNote").arg(pending.serverName));
-		} else if (out == ServiceOutcome::Busy) {
+		} else if (out == ServiceOutcome::Busy || out == ServiceOutcome::Failed) {
+			if (!pending.persistedOnDisk) {
+				pending.persistedOnDisk =
+					writePendingStormClipServiceFile(pending.serverUrl, pending.streamKey);
+			}
 			pendingRestreamLink_ = std::move(pending);
-			accountNote_->setText(tr_("Dock.Busy"));
+			accountNote_->setText(out == ServiceOutcome::Busy ? tr_("Dock.Busy")
+									  : tr_("Dock.RestreamFailed"));
 		} else {
 			std::fill(pending.streamKey.begin(), pending.streamKey.end(), '\0');
 			accountNote_->setText(tr_("Dock.RestreamFailed"));
@@ -1111,8 +1116,13 @@ void Dock::resetAccountSession(const QString &accountMessage)
 	std::fill(apiKey_.begin(), apiKey_.end(), '\0');
 	apiKey_.clear();
 	if (pendingRestreamLink_.has_value()) {
-		std::fill(pendingRestreamLink_->streamKey.begin(), pendingRestreamLink_->streamKey.end(), '\0');
-		pendingRestreamLink_.reset();
+		const bool saved = pendingRestreamLink_->persistedOnDisk ||
+				   writePendingStormClipServiceFile(pendingRestreamLink_->serverUrl,
+								    pendingRestreamLink_->streamKey);
+		if (saved) {
+			std::fill(pendingRestreamLink_->streamKey.begin(), pendingRestreamLink_->streamKey.end(), '\0');
+			pendingRestreamLink_.reset();
+		}
 	}
 	restreamView_.reset();
 	activeRecording_.reset();
@@ -1262,12 +1272,13 @@ void Dock::linkRestream()
 			refresh();
 			return;
 		}
-		if (out == ServiceOutcome::Busy) {
+		if (out == ServiceOutcome::Busy || out == ServiceOutcome::Failed) {
 			pending.serverUrl = serverUrl;
 			pending.serverName = serverName;
 			pending.persistedOnDisk = writePendingStormClipServiceFile(serverUrl, pending.streamKey);
 			pendingRestreamLink_ = std::move(pending);
-			accountNote_->setText(tr_("Dock.Busy"));
+			accountNote_->setText(out == ServiceOutcome::Busy ? tr_("Dock.Busy")
+									  : tr_("Dock.RestreamFailed"));
 		} else {
 			std::fill(pending.streamKey.begin(), pending.streamKey.end(), '\0');
 			accountNote_->setText(tr_("Dock.RestreamFailed"));
@@ -1341,7 +1352,7 @@ void Dock::linkRestream()
 						}
 						self->accountNote_->setText(
 							tr_("Dock.RestreamLinkedNote").arg(serverName));
-					} else if (out == ServiceOutcome::Busy) {
+					} else if (out == ServiceOutcome::Busy || out == ServiceOutcome::Failed) {
 						if (self->pendingRestreamLink_.has_value()) {
 							std::fill(self->pendingRestreamLink_->streamKey.begin(),
 								  self->pendingRestreamLink_->streamKey.end(), '\0');
@@ -1350,7 +1361,9 @@ void Dock::linkRestream()
 							writePendingStormClipServiceFile(serverUrl, parsed->streamKey);
 						self->pendingRestreamLink_ = PendingRestreamLink{
 							serverUrl, parsed->streamKey, serverName, persisted};
-						self->accountNote_->setText(tr_("Dock.Busy"));
+						self->accountNote_->setText(out == ServiceOutcome::Busy
+										    ? tr_("Dock.Busy")
+										    : tr_("Dock.RestreamFailed"));
 					} else {
 						self->accountNote_->setText(tr_("Dock.RestreamFailed"));
 					}
