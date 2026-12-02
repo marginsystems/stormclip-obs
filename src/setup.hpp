@@ -67,4 +67,29 @@ struct Applied {
 /** Make or update the StormClip profile, switch to it, and have OBS load it. */
 Applied applyPreset();
 
+/** Non-secret snapshot of the active profile's streaming service. */
+struct CurrentService {
+	std::string type;
+	std::string server;
+	/** Non-secret StormClip Restream key id (`rs_<id>`), or empty if not a StormClip key. */
+	std::string keyId;
+	bool hasKey = false;
+};
+
+CurrentService readCurrentService();
+
+enum class ServiceOutcome {
+	Applied,
+	Busy,
+	InvalidInput,
+	Failed,
+};
+
+/**
+ * Configure the StormClip profile's streaming service for StormClip Restream (`rtmp_custom`).
+ * Never modifies any profile other than StormClip. If `streamKey` is empty, preserves the
+ * existing StormClip Restream key in the StormClip profile while changing the edge server URL.
+ */
+ServiceOutcome applyRestreamService(const std::string &serverUrl, const std::string &streamKey);
+
 } // namespace stormclip
