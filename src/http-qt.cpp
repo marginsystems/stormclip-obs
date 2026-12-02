@@ -18,6 +18,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "http.hpp"
 
+#include "api-model.hpp"
+
 #include <QByteArray>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -38,12 +40,6 @@ constexpr qint64 kMaxResponseBytes = 256 * 1024;
 QPointer<QNetworkAccessManager> gManager;
 bool gShuttingDown = false;
 
-bool isAllowedUrl(const std::string &url)
-{
-	return url.rfind("https://", 0) == 0 || url.rfind("http://127.0.0.1", 0) == 0 ||
-	       url.rfind("http://localhost", 0) == 0;
-}
-
 } // namespace
 
 void httpSend(HttpRequest request, HttpCallback onDone)
@@ -53,7 +49,7 @@ void httpSend(HttpRequest request, HttpCallback onDone)
 			onDone({0, {}, "Plugin shutting down"});
 		return;
 	}
-	if (!isAllowedUrl(request.url)) {
+	if (!isAllowedApiUrl(request.url)) {
 		if (onDone)
 			onDone({0, {}, "Refused non-HTTPS URL"});
 		return;

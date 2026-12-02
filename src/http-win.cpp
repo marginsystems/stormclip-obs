@@ -18,6 +18,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "http.hpp"
 
+#include "api-model.hpp"
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -26,7 +28,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <algorithm>
 #include <atomic>
-#include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -38,11 +40,28 @@ namespace {
 constexpr size_t kMaxResponseBytes = 256 * 1024;
 constexpr int kTimeoutMs = 15000;
 
+struct Worker {
+	std::shared_ptr<std::atomic<bool>> done;
+	std::thread thread;
+};
+
 std::mutex gMutex;
-std::condition_variable gCv;
 bool gShuttingDown = false;
-int gInFlight = 0;
 std::vector<HINTERNET> gActiveSessions;
+std::vector<Worker> gWorkers;
+
+void reapFinishedWorkersLocked(std::vector<std::thread> &toJoin)
+{
+	auto it = gWorkers.begin();
+	while (it != gWorkers.end()) {
+		if (it->done->load()) {
+			toJoin.push_back(std::move(it->thread));
+			it = gWorkers.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
 
 std::wstring toWide(const std::string &utf8)
 {
@@ -54,12 +73,6 @@ std::wstring toWide(const std::string &utf8)
 	std::wstring out(static_cast<size_t>(n), L'\0');
 	MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), n);
 	return out;
-}
-
-bool isAllowedUrl(const std::string &url)
-{
-	return url.rfind("https://", 0) == 0 || url.rfind("http://127.0.0.1", 0) == 0 ||
-	       url.rfind("http://localhost", 0) == 0;
 }
 
 HttpResponse executeSync(const HttpRequest &request)
@@ -184,52 +197,57 @@ void httpInit()
 
 void httpSend(HttpRequest request, HttpCallback onDone)
 {
-	if (!isAllowedUrl(request.url)) {
+	if (!isAllowedApiUrl(request.url)) {
 		if (onDone)
 			onDone({0, {}, "Refused non-HTTPS URL"});
 		return;
 	}
 
+	std::vector<std::thread> finished;
+	auto done = std::make_shared<std::atomic<bool>>(false);
 	{
 		std::lock_guard<std::mutex> lock(gMutex);
+		reapFinishedWorkersLocked(finished);
 		if (gShuttingDown) {
 			if (onDone)
 				onDone({0, {}, "Plugin shutting down"});
-			return;
+		} else {
+			std::thread t([req = std::move(request), cb = std::move(onDone), done]() {
+				HttpResponse resp = executeSync(req);
+				bool deliver = false;
+				{
+					std::lock_guard<std::mutex> innerLock(gMutex);
+					deliver = !gShuttingDown;
+				}
+				if (deliver && cb)
+					cb(std::move(resp));
+				done->store(true);
+			});
+			gWorkers.push_back({done, std::move(t)});
 		}
-		++gInFlight;
 	}
-
-	std::thread([req = std::move(request), cb = std::move(onDone)]() {
-		HttpResponse resp = executeSync(req);
-		bool deliver = false;
-		{
-			std::lock_guard<std::mutex> lock(gMutex);
-			deliver = !gShuttingDown;
-		}
-		if (deliver && cb)
-			cb(std::move(resp));
-		{
-			std::lock_guard<std::mutex> lock(gMutex);
-			--gInFlight;
-			gCv.notify_all();
-		}
-	}).detach();
+	for (auto &t : finished) {
+		if (t.joinable())
+			t.join();
+	}
 }
 
 void httpShutdown()
 {
 	std::vector<HINTERNET> toClose;
+	std::vector<Worker> workers;
 	{
 		std::lock_guard<std::mutex> lock(gMutex);
 		gShuttingDown = true;
 		toClose.swap(gActiveSessions);
+		workers.swap(gWorkers);
 	}
 	for (HINTERNET s : toClose)
 		WinHttpCloseHandle(s);
-
-	std::unique_lock<std::mutex> lock(gMutex);
-	gCv.wait_for(lock, std::chrono::seconds(3), []() { return gInFlight == 0; });
+	for (auto &w : workers) {
+		if (w.thread.joinable())
+			w.thread.join();
+	}
 }
 
 } // namespace stormclip

@@ -574,6 +574,52 @@ std::string buildClipBody(int minutes)
 	return "{\"minutes\":" + std::to_string(clamped) + "}";
 }
 
+bool isAllowedApiUrl(const std::string &url)
+{
+	if (url.empty())
+		return false;
+	for (unsigned char c : url) {
+		if (std::isspace(c) || c < 0x20)
+			return false;
+	}
+	const size_t schemePos = url.find("://");
+	if (schemePos == std::string::npos)
+		return false;
+	std::string scheme = url.substr(0, schemePos);
+	for (char &c : scheme)
+		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+	const size_t authStart = schemePos + 3;
+	const size_t pathStart = url.find_first_of("/?#", authStart);
+	const std::string authority = pathStart == std::string::npos ? url.substr(authStart)
+								     : url.substr(authStart, pathStart - authStart);
+	if (authority.empty() || authority.find('@') != std::string::npos)
+		return false;
+
+	std::string host;
+	if (authority.front() == '[') {
+		const size_t close = authority.find(']');
+		if (close == std::string::npos || close <= 1)
+			return false;
+		host = authority.substr(1, close - 1);
+		if (close + 1 < authority.size() && authority[close + 1] != ':')
+			return false;
+	} else {
+		const size_t colon = authority.find(':');
+		host = colon == std::string::npos ? authority : authority.substr(0, colon);
+	}
+	if (host.empty())
+		return false;
+	for (char &c : host)
+		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+	if (scheme == "https")
+		return true;
+	if (scheme == "http")
+		return host == "localhost" || host == "127.0.0.1" || host == "::1";
+	return false;
+}
+
 bool isValidRtmpUrl(const std::string &url)
 {
 	const std::string s = trim(url);

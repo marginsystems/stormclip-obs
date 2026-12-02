@@ -18,6 +18,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "http.hpp"
 
+#include "api-model.hpp"
+
 #import <Foundation/Foundation.h>
 
 #include <atomic>
@@ -37,12 +39,6 @@ namespace stormclip {
         int gInFlight = 0;
         bool gShuttingDown = false;
 
-        bool isAllowedUrl(const std::string &url)
-        {
-            return url.rfind("https://", 0) == 0 || url.rfind("http://127.0.0.1", 0) == 0 ||
-                   url.rfind("http://localhost", 0) == 0;
-        }
-
         NSURLSession *ensureSessionLocked()
         {
             if (!gSession) {
@@ -60,7 +56,7 @@ namespace stormclip {
 
     void httpSend(HttpRequest request, HttpCallback onDone)
     {
-        if (!isAllowedUrl(request.url)) {
+        if (!isAllowedApiUrl(request.url)) {
             if (onDone)
                 onDone({0, {}, "Refused non-HTTPS URL"});
             return;

@@ -90,7 +90,9 @@ bool saveApiKey(const std::string &apiKey)
 		}
 		written += static_cast<size_t>(n);
 	}
-	if (fsync(fd) != 0 || close(fd) != 0) {
+	const bool syncOk = fsync(fd) == 0;
+	const bool closeOk = close(fd) == 0;
+	if (!syncOk || !closeOk) {
 		unlink(tmp.c_str());
 		return false;
 	}

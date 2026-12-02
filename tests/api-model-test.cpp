@@ -138,6 +138,19 @@ void testParseLiveAndClip()
 
 void testServiceMatchingAndValidation()
 {
+	check(stormclip::isAllowedApiUrl("https://stormclip.live/v1/restream"), "allows https API URL");
+	check(stormclip::isAllowedApiUrl("http://localhost:8787/v1/restream"), "allows http localhost with port");
+	check(stormclip::isAllowedApiUrl("http://127.0.0.1:8787/v1/live"), "allows http 127.0.0.1 with port");
+	check(stormclip::isAllowedApiUrl("http://[::1]:8787/v1/live"), "allows http IPv6 loopback");
+	check(!stormclip::isAllowedApiUrl("http://localhost.evil.com/v1/restream"),
+	      "rejects localhost subdomain spoofing over http");
+	check(!stormclip::isAllowedApiUrl("http://127.0.0.1.evil.com/v1/restream"),
+	      "rejects 127.0.0.1 subdomain spoofing over http");
+	check(!stormclip::isAllowedApiUrl("http://localhost@evil.com/v1/restream"),
+	      "rejects userinfo spoofing over http");
+	check(!stormclip::isAllowedApiUrl("http://stormclip.live/v1/restream"), "rejects cleartext remote http");
+	check(!stormclip::isAllowedApiUrl("ftp://stormclip.live/v1/restream"), "rejects non-http scheme");
+
 	check(stormclip::isValidRtmpUrl("rtmp://ny.stormclip.live/live"), "valid rtmp url");
 	check(stormclip::isValidRtmpUrl("rtmps://ny.stormclip.live/live"), "valid rtmps url");
 	check(!stormclip::isValidRtmpUrl("https://stormclip.live/live"), "rejects https as rtmp");

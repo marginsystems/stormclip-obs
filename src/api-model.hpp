@@ -99,6 +99,12 @@ std::string buildClipBody(int minutes);
 /** Validate that a server URL is a safe rtmp:// or rtmps:// ingest URL with a path. */
 bool isValidRtmpUrl(const std::string &url);
 
+/**
+ * Validate that an API request URL uses https://, or http:// strictly to loopback
+ * (`localhost` or `127.0.0.1` with exact host boundary and no userinfo).
+ */
+bool isAllowedApiUrl(const std::string &url);
+
 /** Normalize an RTMP URL for comparison (trim whitespace, lowercase scheme+host, strip trailing slash). */
 std::string normalizeRtmpUrl(const std::string &url);
 
