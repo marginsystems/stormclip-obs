@@ -586,6 +586,62 @@ std::string buildClipBody(int minutes)
 	return "{\"minutes\":" + std::to_string(clamped) + "}";
 }
 
+bool isValidIpv6Literal(const std::string &ip)
+{
+	if (ip.size() < 2 || ip.size() > 45 || ip.find(':') == std::string::npos)
+		return false;
+	bool seenCompress = false;
+	int groups = 0;
+	size_t i = 0;
+	while (i < ip.size()) {
+		if (ip[i] == ':') {
+			if (i + 1 >= ip.size() || ip[i + 1] != ':' || seenCompress)
+				return false;
+			seenCompress = true;
+			i += 2;
+			if (i == ip.size())
+				break;
+			continue;
+		}
+		const size_t start = i;
+		while (i < ip.size() && std::isxdigit(static_cast<unsigned char>(ip[i])))
+			++i;
+		const size_t len = i - start;
+		if (len == 0 || len > 4)
+			return false;
+		++groups;
+		if (i < ip.size()) {
+			if (ip[i] != ':')
+				return false;
+			if (i + 1 < ip.size() && ip[i + 1] == ':')
+				continue;
+			++i;
+			if (i == ip.size())
+				return false;
+		}
+	}
+	return seenCompress ? (groups <= 7) : (groups == 8);
+}
+
+bool isValidHostname(const std::string &host)
+{
+	if (host.empty() || host.size() > 253 || host.front() == '.' || host.back() == '.')
+		return false;
+	bool prevDot = false;
+	for (unsigned char c : host) {
+		if (c == '.') {
+			if (prevDot)
+				return false;
+			prevDot = true;
+		} else if (std::isalnum(c) || c == '-') {
+			prevDot = false;
+		} else {
+			return false;
+		}
+	}
+	return true;
+}
+
 bool parseAuthorityHost(const std::string &authority, std::string &outHost)
 {
 	if (authority.empty() || authority.find('@') != std::string::npos)
@@ -593,7 +649,9 @@ bool parseAuthorityHost(const std::string &authority, std::string &outHost)
 
 	std::string host;
 	std::string portStr;
+	bool bracketed = false;
 	if (authority.front() == '[') {
+		bracketed = true;
 		const size_t close = authority.find(']');
 		if (close == std::string::npos || close <= 1)
 			return false;
@@ -618,7 +676,7 @@ bool parseAuthorityHost(const std::string &authority, std::string &outHost)
 				return false;
 		}
 	}
-	if (host.empty())
+	if (bracketed ? !isValidIpv6Literal(host) : !isValidHostname(host))
 		return false;
 	if (!portStr.empty()) {
 		if (portStr.size() > 5)

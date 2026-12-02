@@ -167,6 +167,8 @@ void testServiceMatchingAndValidation()
 	check(!stormclip::isValidRtmpUrl("rtmp://:1935/live"), "rejects port-only rtmp authority");
 	check(!stormclip::isValidRtmpUrl("rtmp://ny.stormclip.live:abc/live"), "rejects non-numeric port");
 	check(stormclip::isValidRtmpUrl("rtmp://ny.stormclip.live:1935/live"), "allows explicit valid rtmp port");
+	check(!stormclip::isValidRtmpUrl("rtmp://[not-an-ip]/live"), "rejects malformed bracketed IP literal");
+	check(stormclip::isValidRtmpUrl("rtmp://[2001:db8::1]:1935/live"), "allows valid IPv6 literal with port");
 
 	check(stormclip::normalizeRtmpUrl("  RTMP://NY.StormClip.Live/live/ ") == "rtmp://ny.stormclip.live/live",
 	      "normalizes scheme, host, and trailing slash");
