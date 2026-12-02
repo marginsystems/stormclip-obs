@@ -1069,7 +1069,7 @@ void Dock::syncCloud()
 
 void Dock::fetchLiveRecordings()
 {
-	if (shuttingDown_ || apiKey_.empty())
+	if (shuttingDown_ || apiKey_.empty() || clipping_)
 		return;
 	const uint64_t gen = generation_;
 	const uint64_t seq = ++liveSeq_;
@@ -1335,16 +1335,16 @@ void Dock::triggerClip(int minutes)
 			[self, alive, gen, seq, sendClip, resp = std::move(resp)]() {
 				if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen)
 					return;
-				if (resp.status == 401 || resp.status == 403) {
-					const bool cleared = clearApiKey();
-					self->resetAccountSession(cleared ? tr_("Dock.AuthFailed")
-									  : tr_("Dock.DisconnectFailed"));
-					return;
-				}
 				if (self->liveSeq_ != seq) {
 					self->clipping_ = false;
 					self->clipNote_->setText(QString());
 					self->updateClipUi();
+					return;
+				}
+				if (resp.status == 401 || resp.status == 403) {
+					const bool cleared = clearApiKey();
+					self->resetAccountSession(cleared ? tr_("Dock.AuthFailed")
+									  : tr_("Dock.DisconnectFailed"));
 					return;
 				}
 				if (!resp.error.empty()) {
