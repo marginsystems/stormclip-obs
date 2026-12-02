@@ -592,6 +592,36 @@ std::string buildClipBody(int minutes)
 	return "{\"minutes\":" + std::to_string(clamped) + "}";
 }
 
+bool isValidIpv4Literal(const std::string &ip)
+{
+	int octets = 0;
+	size_t i = 0;
+	while (i < ip.size()) {
+		if (octets == 4)
+			return false;
+		const size_t start = i;
+		int val = 0;
+		while (i < ip.size() && std::isdigit(static_cast<unsigned char>(ip[i]))) {
+			val = val * 10 + (ip[i] - '0');
+			if (val > 255)
+				return false;
+			++i;
+		}
+		const size_t len = i - start;
+		if (len == 0 || len > 3 || (len > 1 && ip[start] == '0'))
+			return false;
+		++octets;
+		if (i < ip.size()) {
+			if (ip[i] != '.')
+				return false;
+			++i;
+			if (i == ip.size())
+				return false;
+		}
+	}
+	return octets == 4;
+}
+
 bool isValidIpv6Literal(const std::string &ip)
 {
 	if (ip.size() < 2 || ip.size() > 45 || ip.find(':') == std::string::npos)
@@ -608,6 +638,13 @@ bool isValidIpv6Literal(const std::string &ip)
 			if (i == ip.size())
 				break;
 			continue;
+		}
+		if (ip.find(':', i) == std::string::npos && ip.find('.', i) != std::string::npos) {
+			if (!isValidIpv4Literal(ip.substr(i)))
+				return false;
+			groups += 2;
+			i = ip.size();
+			break;
 		}
 		const size_t start = i;
 		while (i < ip.size() && std::isxdigit(static_cast<unsigned char>(ip[i])))

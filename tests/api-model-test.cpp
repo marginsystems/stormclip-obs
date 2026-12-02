@@ -172,6 +172,15 @@ void testServiceMatchingAndValidation()
 	check(!stormclip::isValidRtmpUrl("rtmp://-edge.stormclip.live/live"), "rejects leading hyphen DNS label");
 	check(!stormclip::isValidRtmpUrl("rtmp://edge-.stormclip.live/live"), "rejects trailing hyphen DNS label");
 	check(stormclip::isValidRtmpUrl("rtmp://[2001:db8::1]:1935/live"), "allows valid IPv6 literal with port");
+	check(stormclip::isValidRtmpUrl("rtmp://[::ffff:192.0.2.1]/live"), "allows IPv4-mapped IPv6 literal");
+	check(stormclip::isValidRtmpUrl("rtmp://[64:ff9b::192.0.2.33]:1935/live"),
+	      "allows IPv4-embedded IPv6 literal with port");
+	check(stormclip::isValidRtmpUrl("rtmp://[0:0:0:0:0:ffff:192.0.2.1]/live"),
+	      "allows full IPv4-embedded IPv6 literal");
+	check(!stormclip::isValidRtmpUrl("rtmp://[::ffff:192.0.2.999]/live"),
+	      "rejects out-of-range octet in IPv4-embedded IPv6 literal");
+	check(!stormclip::isValidRtmpUrl("rtmp://[1:2:3:4:5:6::192.0.2.1]/live"),
+	      "rejects over-long compressed IPv4-embedded IPv6 literal");
 
 	check(stormclip::normalizeRtmpUrl("  RTMP://NY.StormClip.Live/live/ ") == "rtmp://ny.stormclip.live/live",
 	      "normalizes scheme, host, and trailing slash");
