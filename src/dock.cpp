@@ -542,6 +542,13 @@ void Dock::applyStyle()
 
 void Dock::prepareShutdown()
 {
+	if (pendingRestreamLink_.has_value()) {
+		if (!readCurrent().busy) {
+			applyRestreamService(pendingRestreamLink_->serverUrl, pendingRestreamLink_->streamKey);
+		}
+		std::fill(pendingRestreamLink_->streamKey.begin(), pendingRestreamLink_->streamKey.end(), '\0');
+		pendingRestreamLink_.reset();
+	}
 	shuttingDown_ = true;
 	alive_->store(false);
 	if (pollTimer_)
@@ -571,6 +578,21 @@ void Dock::refresh()
 {
 	if (applying_ || shuttingDown_)
 		return;
+	if (pendingRestreamLink_.has_value() && !readCurrent().busy) {
+		auto pending = std::move(*pendingRestreamLink_);
+		pendingRestreamLink_.reset();
+		const ServiceOutcome out = applyRestreamService(pending.serverUrl, pending.streamKey);
+		if (out == ServiceOutcome::Applied) {
+			std::fill(pending.streamKey.begin(), pending.streamKey.end(), '\0');
+			accountNote_->setText(tr_("Dock.RestreamLinkedNote").arg(pending.serverName));
+		} else if (out == ServiceOutcome::Busy) {
+			pendingRestreamLink_ = std::move(pending);
+			accountNote_->setText(tr_("Dock.Busy"));
+		} else {
+			std::fill(pending.streamKey.begin(), pending.streamKey.end(), '\0');
+			accountNote_->setText(tr_("Dock.RestreamFailed"));
+		}
+	}
 	const Preset preset;
 	const Current current = readCurrent();
 	if (!lastProfile_.empty() && current.profile != lastProfile_) {
@@ -987,6 +1009,10 @@ void Dock::resetAccountSession(const QString &accountMessage)
 	++liveSeq_;
 	std::fill(apiKey_.begin(), apiKey_.end(), '\0');
 	apiKey_.clear();
+	if (pendingRestreamLink_.has_value()) {
+		std::fill(pendingRestreamLink_->streamKey.begin(), pendingRestreamLink_->streamKey.end(), '\0');
+		pendingRestreamLink_.reset();
+	}
 	restreamView_.reset();
 	activeRecording_.reset();
 	titleEdited_ = false;
@@ -1125,6 +1151,28 @@ void Dock::linkRestream()
 		return;
 	}
 
+	if (pendingRestreamLink_.has_value()) {
+		auto pending = std::move(*pendingRestreamLink_);
+		pendingRestreamLink_.reset();
+		const ServiceOutcome out = applyRestreamService(serverUrl, pending.streamKey);
+		if (out == ServiceOutcome::Applied) {
+			std::fill(pending.streamKey.begin(), pending.streamKey.end(), '\0');
+			accountNote_->setText(tr_("Dock.RestreamLinkedNote").arg(serverName));
+			refresh();
+			return;
+		}
+		if (out == ServiceOutcome::Busy) {
+			pending.serverUrl = serverUrl;
+			pending.serverName = serverName;
+			pendingRestreamLink_ = std::move(pending);
+			accountNote_->setText(tr_("Dock.Busy"));
+		} else {
+			std::fill(pending.streamKey.begin(), pending.streamKey.end(), '\0');
+			accountNote_->setText(tr_("Dock.RestreamFailed"));
+		}
+		return;
+	}
+
 	// If OBS's StormClip profile already holds the matching Restream key, just switch the edge server URL
 	// without rotating the user's ingest key.
 	const CurrentService svc = readCurrentService();
@@ -1179,9 +1227,20 @@ void Dock::linkRestream()
 					self->restreamView_ = parsed->view;
 					const ServiceOutcome out = applyRestreamService(serverUrl, parsed->streamKey);
 					if (out == ServiceOutcome::Applied) {
+						if (self->pendingRestreamLink_.has_value()) {
+							std::fill(self->pendingRestreamLink_->streamKey.begin(),
+								  self->pendingRestreamLink_->streamKey.end(), '\0');
+							self->pendingRestreamLink_.reset();
+						}
 						self->accountNote_->setText(
 							tr_("Dock.RestreamLinkedNote").arg(serverName));
 					} else if (out == ServiceOutcome::Busy) {
+						if (self->pendingRestreamLink_.has_value()) {
+							std::fill(self->pendingRestreamLink_->streamKey.begin(),
+								  self->pendingRestreamLink_->streamKey.end(), '\0');
+						}
+						self->pendingRestreamLink_ =
+							PendingRestreamLink{serverUrl, parsed->streamKey, serverName};
 						self->accountNote_->setText(tr_("Dock.Busy"));
 					} else {
 						self->accountNote_->setText(tr_("Dock.RestreamFailed"));
@@ -1277,7 +1336,10 @@ void Dock::triggerClip(int minutes)
 			return;
 		HttpRequest req;
 		req.method = "POST";
-		req.url = self->apiBaseUrl() + "/v1/live/" + recId + "/clip";
+		const QByteArray encodedId =
+			QUrl::toPercentEncoding(QString::fromStdString(recId), {},
+						(recId == "." || recId == "..") ? QByteArray(".") : QByteArray());
+		req.url = self->apiBaseUrl() + "/v1/live/" + encodedId.toStdString() + "/clip";
 		req.bearerToken = self->apiKey_;
 		req.body = buildClipBody(minutes);
 		httpSend(std::move(req), [self, alive, gen](HttpResponse resp) {
