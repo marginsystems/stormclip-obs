@@ -344,7 +344,7 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	connect(setTitleBtn_, &QPushButton::clicked, this, &Dock::saveStreamTitle);
 	connect(titleInput_, &QLineEdit::returnPressed, this, &Dock::saveStreamTitle);
 	connect(titleInput_, &QLineEdit::textEdited, this, [this]() { titleEdited_ = true; });
-	connect(clipBtn_, &QPushButton::clicked, this, &Dock::clipLastMinute);
+	connect(clipBtn_, &QPushButton::clicked, this, [this]() { triggerClip(clipMinutes_); });
 	connect(getKeyBtn, &QPushButton::clicked, this,
 		[]() { QDesktopServices::openUrl(QUrl(QString::fromUtf8(kDashboard))); });
 	connect(open, &QPushButton::clicked, this,
@@ -648,7 +648,7 @@ void Dock::loadAccount()
 	if (shuttingDown_)
 		return;
 	// Keep isolated self-tests strictly offline and away from the developer's OS keychain unless overridden.
-	if (isSelfTestArmed() && qEnvironmentVariable("STORMCLIP_API_BASE").isEmpty()) {
+	if (isSelfTestArmed() && qEnvironmentVariable("STORMCLIP_API_BASE").trimmed().isEmpty()) {
 		updateAccountUi();
 		return;
 	}
@@ -927,6 +927,8 @@ void Dock::connectAccount()
 									}
 									self->apiKey_ = key;
 									self->apiKeyInput_->clear();
+									++self->restreamSeq_;
+									++self->liveSeq_;
 									RestreamView locked;
 									locked.locked = true;
 									self->restreamView_ = locked;
@@ -939,7 +941,25 @@ void Dock::connectAccount()
 									self->updateHeaderBadge();
 									return;
 								}
-								self->accountNote_->setText(tr_("Dock.AuthFailed"));
+								if (!liveResp.error.empty()) {
+									self->accountNote_->setText(
+										tr_("Dock.NetworkFailed")
+											.arg(QString::fromStdString(
+												liveResp.error)));
+								} else if (liveResp.status == 401 ||
+									   liveResp.status == 403) {
+									self->accountNote_->setText(
+										tr_("Dock.AuthFailed"));
+								} else {
+									const std::string err =
+										parseErrorMessage(liveResp.body);
+									self->accountNote_->setText(
+										err.empty()
+											? tr_("Dock.NetworkFailed")
+												  .arg(QString("HTTP %1")
+													       .arg(liveResp.status))
+											: QString::fromStdString(err));
+								}
 								self->updateAccountUi();
 							},
 							Qt::QueuedConnection);
@@ -956,12 +976,11 @@ void Dock::connectAccount()
 	});
 }
 
-void Dock::disconnectAccount()
+void Dock::resetAccountSession(const QString &accountMessage)
 {
-	if (shuttingDown_)
-		return;
 	++generation_;
-	clearApiKey();
+	++restreamSeq_;
+	++liveSeq_;
 	std::fill(apiKey_.begin(), apiKey_.end(), '\0');
 	apiKey_.clear();
 	restreamView_.reset();
@@ -971,10 +990,21 @@ void Dock::disconnectAccount()
 	linkingRestream_ = false;
 	savingTitle_ = false;
 	clipping_ = false;
-	accountNote_->setText(QString());
+	accountNote_->setText(accountMessage);
 	clipNote_->setText(QString());
 	updateAccountUi();
 	updateHeaderBadge();
+}
+
+void Dock::disconnectAccount()
+{
+	if (shuttingDown_)
+		return;
+	if (!clearApiKey()) {
+		accountNote_->setText(tr_("Dock.DisconnectFailed"));
+		return;
+	}
+	resetAccountSession(QString());
 }
 
 void Dock::syncCloud()
@@ -982,6 +1012,7 @@ void Dock::syncCloud()
 	if (shuttingDown_ || apiKey_.empty())
 		return;
 	const uint64_t gen = generation_;
+	const uint64_t seq = ++restreamSeq_;
 	QPointer<Dock> self(this);
 	auto alive = alive_;
 
@@ -990,22 +1021,24 @@ void Dock::syncCloud()
 	req.url = apiBaseUrl() + "/v1/restream";
 	req.bearerToken = apiKey_;
 
-	httpSend(std::move(req), [self, alive, gen](HttpResponse resp) {
+	httpSend(std::move(req), [self, alive, gen, seq](HttpResponse resp) {
 		if (!alive->load())
 			return;
 		QMetaObject::invokeMethod(
 			qApp,
-			[self, alive, gen, resp = std::move(resp)]() {
-				if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen)
+			[self, alive, gen, seq, resp = std::move(resp)]() {
+				if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen ||
+				    self->restreamSeq_ != seq)
 					return;
 				if (!resp.error.empty()) {
 					obs_log(LOG_WARNING, "restream sync error: %s",
 						redactSecrets(resp.error).c_str());
 					return;
 				}
-				if (resp.status == 401) {
-					self->disconnectAccount();
-					self->accountNote_->setText(tr_("Dock.AuthFailed"));
+				if (resp.status == 401 || resp.status == 403) {
+					const bool cleared = clearApiKey();
+					self->resetAccountSession(cleared ? tr_("Dock.AuthFailed")
+									  : tr_("Dock.DisconnectFailed"));
 					return;
 				}
 				if (resp.status == 200) {
@@ -1033,6 +1066,7 @@ void Dock::fetchLiveRecordings()
 	if (shuttingDown_ || apiKey_.empty())
 		return;
 	const uint64_t gen = generation_;
+	const uint64_t seq = ++liveSeq_;
 	QPointer<Dock> self(this);
 	auto alive = alive_;
 
@@ -1041,14 +1075,21 @@ void Dock::fetchLiveRecordings()
 	req.url = apiBaseUrl() + "/v1/live";
 	req.bearerToken = apiKey_;
 
-	httpSend(std::move(req), [self, alive, gen](HttpResponse resp) {
+	httpSend(std::move(req), [self, alive, gen, seq](HttpResponse resp) {
 		if (!alive->load())
 			return;
 		QMetaObject::invokeMethod(
 			qApp,
-			[self, alive, gen, resp = std::move(resp)]() {
-				if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen)
+			[self, alive, gen, seq, resp = std::move(resp)]() {
+				if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen ||
+				    self->liveSeq_ != seq)
 					return;
+				if (resp.status == 401 || resp.status == 403) {
+					const bool cleared = clearApiKey();
+					self->resetAccountSession(cleared ? tr_("Dock.AuthFailed")
+									  : tr_("Dock.DisconnectFailed"));
+					return;
+				}
 				if (resp.status == 200) {
 					if (auto recs = parseLiveRecordings(resp.body)) {
 						self->activeRecording_ = pickActiveRecording(*recs);
@@ -1125,6 +1166,7 @@ void Dock::linkRestream()
 						self->onServerSelectionChanged();
 						return;
 					}
+					++self->restreamSeq_;
 					self->restreamView_ = parsed->view;
 					const ServiceOutcome out = applyRestreamService(serverUrl, parsed->streamKey);
 					if (out == ServiceOutcome::Applied) {
@@ -1164,12 +1206,12 @@ void Dock::saveStreamTitle()
 	req.bearerToken = apiKey_;
 	req.body = buildTitleBody(title);
 
-	httpSend(std::move(req), [self, alive, gen](HttpResponse resp) {
+	httpSend(std::move(req), [self, alive, gen, sentTitle = title](HttpResponse resp) {
 		if (!alive->load())
 			return;
 		QMetaObject::invokeMethod(
 			qApp,
-			[self, alive, gen, resp = std::move(resp)]() {
+			[self, alive, gen, sentTitle, resp = std::move(resp)]() {
 				if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen)
 					return;
 				self->savingTitle_ = false;
@@ -1180,9 +1222,12 @@ void Dock::saveStreamTitle()
 					return;
 				}
 				if (resp.status == 200) {
-					self->titleEdited_ = false;
-					if (auto view = parseRestreamView(resp.body))
+					if (self->titleInput_->text().trimmed().toStdString() == sentTitle)
+						self->titleEdited_ = false;
+					if (auto view = parseRestreamView(resp.body)) {
+						++self->restreamSeq_;
 						self->restreamView_ = std::move(*view);
+					}
 					self->accountNote_->setText(tr_("Dock.TitleSaved"));
 					self->updateRestreamUi();
 					return;
@@ -1198,6 +1243,11 @@ void Dock::saveStreamTitle()
 
 void Dock::clipLastMinute()
 {
+	triggerClip(1);
+}
+
+void Dock::triggerClip(int minutes)
+{
 	if (shuttingDown_ || clipping_)
 		return;
 	if (apiKey_.empty()) {
@@ -1210,7 +1260,6 @@ void Dock::clipLastMinute()
 	updateClipUi();
 
 	const uint64_t gen = generation_;
-	const int minutes = clipMinutes_;
 	QPointer<Dock> self(this);
 	auto alive = alive_;
 
@@ -1235,6 +1284,11 @@ void Dock::clipLastMinute()
 						self->clipNote_->setText(
 							tr_("Dock.NetworkFailed")
 								.arg(QString::fromStdString(resp.error)));
+					} else if (resp.status == 401 || resp.status == 403) {
+						const bool cleared = clearApiKey();
+						self->resetAccountSession(cleared ? tr_("Dock.AuthFailed")
+										  : tr_("Dock.DisconnectFailed"));
+						return;
 					} else if (resp.status == 201 || resp.status == 200) {
 						auto res = parseClipResult(resp.body);
 						obs_log(LOG_INFO, "live clip queued: job=%s",
@@ -1259,32 +1313,52 @@ void Dock::clipLastMinute()
 	}
 
 	// Fetch live recordings on demand in case the user pressed the hotkey right after going live.
+	const uint64_t seq = ++liveSeq_;
 	HttpRequest liveReq;
 	liveReq.method = "GET";
 	liveReq.url = apiBaseUrl() + "/v1/live";
 	liveReq.bearerToken = apiKey_;
-	httpSend(std::move(liveReq), [self, alive, gen, sendClip](HttpResponse resp) {
+	httpSend(std::move(liveReq), [self, alive, gen, seq, sendClip](HttpResponse resp) {
 		if (!alive->load())
 			return;
 		QMetaObject::invokeMethod(
 			qApp,
-			[self, alive, gen, sendClip, resp = std::move(resp)]() {
+			[self, alive, gen, seq, sendClip, resp = std::move(resp)]() {
 				if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen)
 					return;
+				if (!resp.error.empty()) {
+					self->clipping_ = false;
+					self->clipNote_->setText(
+						tr_("Dock.NetworkFailed").arg(QString::fromStdString(resp.error)));
+					self->updateClipUi();
+					return;
+				}
+				if (resp.status == 401 || resp.status == 403) {
+					const bool cleared = clearApiKey();
+					self->resetAccountSession(cleared ? tr_("Dock.AuthFailed")
+									  : tr_("Dock.DisconnectFailed"));
+					return;
+				}
 				if (resp.status == 200) {
 					if (auto recs = parseLiveRecordings(resp.body)) {
-						self->activeRecording_ = pickActiveRecording(*recs);
-						if (self->activeRecording_.has_value()) {
-							sendClip(self->activeRecording_->id);
+						auto picked = pickActiveRecording(*recs);
+						if (self->liveSeq_ == seq)
+							self->activeRecording_ = picked;
+						if (picked.has_value()) {
+							sendClip(picked->id);
 							return;
 						}
+						self->clipping_ = false;
+						self->clipNote_->setText(tr_("Dock.ClipNoRecording"));
+						self->updateClipUi();
+						return;
 					}
 				}
 				self->clipping_ = false;
+				const std::string err = parseErrorMessage(resp.body);
 				self->clipNote_->setText(
-					resp.error.empty()
-						? tr_("Dock.ClipNoRecording")
-						: tr_("Dock.NetworkFailed").arg(QString::fromStdString(resp.error)));
+					err.empty() ? tr_("Dock.NetworkFailed").arg(QString("HTTP %1").arg(resp.status))
+						    : QString::fromStdString(err));
 				self->updateClipUi();
 			},
 			Qt::QueuedConnection);
