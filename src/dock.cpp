@@ -753,7 +753,7 @@ void Dock::updateHeaderBadge()
 		setBadgeState(headerBadge_, tr_("Dock.BadgeLive"), "live");
 		return;
 	}
-	if (!apiKey_.empty()) {
+	if (!apiKey_.empty() && !authRejected_) {
 		headerBadge_->setVisible(true);
 		setBadgeState(headerBadge_, tr_("Dock.BadgeConnected"), "ready");
 		return;
@@ -765,7 +765,7 @@ void Dock::updatePollInterval()
 {
 	if (!pollTimer_ || shuttingDown_)
 		return;
-	if (apiKey_.empty()) {
+	if (apiKey_.empty() || authRejected_) {
 		pollTimer_->stop();
 		return;
 	}
@@ -792,10 +792,11 @@ void Dock::loadAccount()
 
 void Dock::updateAccountUi()
 {
-	const bool signedIn = !apiKey_.empty();
-	connectPane_->setVisible(!signedIn);
-	connectedPane_->setVisible(signedIn);
-	disconnectBtn_->setVisible(signedIn);
+	const bool canDisconnect = !apiKey_.empty();
+	const bool signedIn = canDisconnect && !authRejected_;
+	connectPane_->setVisible(!canDisconnect);
+	connectedPane_->setVisible(canDisconnect);
+	disconnectBtn_->setVisible(canDisconnect);
 	refreshBtn_->setVisible(signedIn);
 	clipCard_->setVisible(signedIn);
 	connectBtn_->setEnabled(!connecting_);
@@ -809,6 +810,14 @@ void Dock::updateRestreamUi()
 {
 	if (apiKey_.empty())
 		return;
+
+	if (authRejected_) {
+		restreamStatus_->setText(tr_("Dock.AuthFailed"));
+		targetsRow_->setVisible(false);
+		restreamControls_->setVisible(false);
+		titleRow_->setVisible(false);
+		return;
+	}
 
 	if (!restreamView_) {
 		restreamStatus_->setText(tr_("Dock.Connecting"));
@@ -1131,7 +1140,31 @@ void Dock::resetAccountSession(const QString &accountMessage)
 	linkingRestream_ = false;
 	savingTitle_ = false;
 	clipping_ = false;
+	authRejected_ = false;
 	accountNote_->setText(accountMessage);
+	clipNote_->setText(QString());
+	updateAccountUi();
+	updateHeaderBadge();
+}
+
+void Dock::handleAuthRejected()
+{
+	if (clearApiKey()) {
+		resetAccountSession(tr_("Dock.AuthFailed"));
+		return;
+	}
+	++generation_;
+	++restreamSeq_;
+	++liveSeq_;
+	authRejected_ = true;
+	restreamView_.reset();
+	activeRecording_.reset();
+	titleEdited_ = false;
+	connecting_ = false;
+	linkingRestream_ = false;
+	savingTitle_ = false;
+	clipping_ = false;
+	accountNote_->setText(tr_("Dock.DisconnectFailed"));
 	clipNote_->setText(QString());
 	updateAccountUi();
 	updateHeaderBadge();
@@ -1150,7 +1183,7 @@ void Dock::disconnectAccount()
 
 void Dock::syncCloud()
 {
-	if (shuttingDown_ || apiKey_.empty())
+	if (shuttingDown_ || apiKey_.empty() || authRejected_)
 		return;
 	const uint64_t gen = generation_;
 	const uint64_t seq = ++restreamSeq_;
@@ -1177,9 +1210,7 @@ void Dock::syncCloud()
 					return;
 				}
 				if (resp.status == 401 || resp.status == 403) {
-					const bool cleared = clearApiKey();
-					self->resetAccountSession(cleared ? tr_("Dock.AuthFailed")
-									  : tr_("Dock.DisconnectFailed"));
+					self->handleAuthRejected();
 					return;
 				}
 				if (resp.status == 200) {
@@ -1206,7 +1237,7 @@ void Dock::syncCloud()
 
 void Dock::fetchLiveRecordings()
 {
-	if (shuttingDown_ || apiKey_.empty() || clipping_)
+	if (shuttingDown_ || apiKey_.empty() || authRejected_ || clipping_)
 		return;
 	const uint64_t gen = generation_;
 	const uint64_t seq = ++liveSeq_;
@@ -1228,9 +1259,7 @@ void Dock::fetchLiveRecordings()
 				    self->liveSeq_ != seq)
 					return;
 				if (resp.status == 401 || resp.status == 403) {
-					const bool cleared = clearApiKey();
-					self->resetAccountSession(cleared ? tr_("Dock.AuthFailed")
-									  : tr_("Dock.DisconnectFailed"));
+					self->handleAuthRejected();
 					return;
 				}
 				if (resp.error.empty() && resp.status == 200) {
@@ -1249,7 +1278,7 @@ void Dock::fetchLiveRecordings()
 
 void Dock::linkRestream()
 {
-	if (shuttingDown_ || apiKey_.empty() || !restreamView_ || linkingRestream_)
+	if (shuttingDown_ || apiKey_.empty() || authRejected_ || !restreamView_ || linkingRestream_)
 		return;
 	const std::string serverUrl = serverCombo_->currentData().toString().toStdString();
 	const QString serverName = serverCombo_->currentText();
@@ -1334,6 +1363,10 @@ void Dock::linkRestream()
 					self->onServerSelectionChanged();
 					return;
 				}
+				if (resp.status == 401 || resp.status == 403) {
+					self->handleAuthRejected();
+					return;
+				}
 				if (resp.status == 201 || resp.status == 200) {
 					auto parsed = parseRestreamKeyResult(resp.body);
 					if (!parsed) {
@@ -1381,7 +1414,7 @@ void Dock::linkRestream()
 
 void Dock::saveStreamTitle()
 {
-	if (shuttingDown_ || apiKey_.empty() || savingTitle_)
+	if (shuttingDown_ || apiKey_.empty() || authRejected_ || savingTitle_)
 		return;
 	const std::string title = titleInput_->text().trimmed().toStdString();
 	savingTitle_ = true;
@@ -1409,6 +1442,10 @@ void Dock::saveStreamTitle()
 				if (!resp.error.empty()) {
 					self->accountNote_->setText(
 						tr_("Dock.NetworkFailed").arg(QString::fromStdString(resp.error)));
+					return;
+				}
+				if (resp.status == 401 || resp.status == 403) {
+					self->handleAuthRejected();
 					return;
 				}
 				if (resp.status == 200) {
@@ -1440,8 +1477,8 @@ void Dock::triggerClip(int minutes)
 {
 	if (shuttingDown_ || clipping_)
 		return;
-	if (apiKey_.empty()) {
-		accountNote_->setText(tr_("Dock.ClipSignInFirst"));
+	if (apiKey_.empty() || authRejected_) {
+		accountNote_->setText(tr_(authRejected_ ? "Dock.DisconnectFailed" : "Dock.ClipSignInFirst"));
 		return;
 	}
 
@@ -1478,9 +1515,7 @@ void Dock::triggerClip(int minutes)
 							tr_("Dock.NetworkFailed")
 								.arg(QString::fromStdString(resp.error)));
 					} else if (resp.status == 401 || resp.status == 403) {
-						const bool cleared = clearApiKey();
-						self->resetAccountSession(cleared ? tr_("Dock.AuthFailed")
-										  : tr_("Dock.DisconnectFailed"));
+						self->handleAuthRejected();
 						return;
 					} else if (resp.status == 201 || resp.status == 200) {
 						auto res = parseClipResult(resp.body);
@@ -1526,9 +1561,7 @@ void Dock::triggerClip(int minutes)
 					return;
 				}
 				if (resp.status == 401 || resp.status == 403) {
-					const bool cleared = clearApiKey();
-					self->resetAccountSession(cleared ? tr_("Dock.AuthFailed")
-									  : tr_("Dock.DisconnectFailed"));
+					self->handleAuthRejected();
 					return;
 				}
 				if (!resp.error.empty()) {

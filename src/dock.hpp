@@ -90,6 +90,7 @@ private:
 	void setClipMinutes(int minutes);
 	void triggerClip(int minutes);
 	void resetAccountSession(const QString &accountMessage);
+	void handleAuthRejected();
 	void fetchLiveRecordings();
 	std::string apiBaseUrl() const;
 
@@ -158,6 +159,7 @@ private:
 	bool linkingRestream_ = false;
 	bool savingTitle_ = false;
 	bool clipping_ = false;
+	bool authRejected_ = false;
 	bool pendingRestart_ = false;
 	bool shuttingDown_ = false;
 };
