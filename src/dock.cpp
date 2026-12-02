@@ -1053,6 +1053,8 @@ void Dock::syncCloud()
 					locked.locked = true;
 					self->restreamView_ = locked;
 					self->updateRestreamUi();
+					self->updateHeaderBadge();
+					self->updatePollInterval();
 				}
 			},
 			Qt::QueuedConnection);
@@ -1342,8 +1344,17 @@ void Dock::triggerClip(int minutes)
 				if (resp.status == 200) {
 					if (auto recs = parseLiveRecordings(resp.body)) {
 						auto picked = pickActiveRecording(*recs);
-						if (self->liveSeq_ == seq)
-							self->activeRecording_ = picked;
+						if (self->liveSeq_ != seq) {
+							if (self->activeRecording_.has_value()) {
+								sendClip(self->activeRecording_->id);
+								return;
+							}
+							self->clipping_ = false;
+							self->clipNote_->setText(tr_("Dock.ClipNoRecording"));
+							self->updateClipUi();
+							return;
+						}
+						self->activeRecording_ = picked;
 						if (picked.has_value()) {
 							sendClip(picked->id);
 							return;
