@@ -2,7 +2,7 @@
 
 A plugin that connects OBS Studio to [StormClip](https://stormclip.live), the service that turns a stream into captioned vertical clips. It is made by Mergestorm, Inc. It is a third-party plugin and is not affiliated with or endorsed by the OBS Project.
 
-## What it does today (0.2.0)
+## What it does today (0.2.1)
 
 It adds a **StormClip** dock to OBS Studio with three cards:
 

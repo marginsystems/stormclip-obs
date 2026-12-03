@@ -468,8 +468,10 @@ RestreamView readRestreamObject(const JsonValue &root)
 		view.kbps = kbps->asInt();
 	if (const auto *err = root.field("error"))
 		view.error = err->asString();
-	if (const auto *title = root.field("title"))
+	if (const auto *title = root.field("title"); title && title->isString()) {
+		view.hasTitle = true;
 		view.title = title->asString();
+	}
 
 	if (const auto *targets = root.field("targets"); targets && targets->asArray()) {
 		for (const auto &item : *targets->asArray()) {
@@ -492,6 +494,24 @@ RestreamView readRestreamObject(const JsonValue &root)
 				if (const auto *n = ch->field("name"))
 					t.channelName = n->asString();
 			}
+			if (const auto *info = item.field("info"); info && info->isObject()) {
+				t.info.hasInfo = true;
+				if (const auto *f = info->field("title"))
+					t.info.ownTitle = trim(f->asString());
+				if (const auto *f = info->field("connectable"))
+					t.info.connectable = f->asBool();
+				if (const auto *acc = info->field("account"); acc && acc->isObject())
+					t.info.connected = true;
+				if (const auto *lnk = info->field("linked"); lnk && lnk->isObject())
+					t.info.linkedForClips = true;
+				if (const auto *sent = info->field("sent"); sent && sent->isObject()) {
+					t.info.sent = true;
+					if (const auto *at = sent->field("at"))
+						t.info.sentAtMs = at->asInt64();
+					if (const auto *err = sent->field("error"))
+						t.info.sentError = trim(err->asString());
+				}
+			}
 			if (!t.platform.empty())
 				view.targets.push_back(std::move(t));
 		}
@@ -502,6 +522,58 @@ RestreamView readRestreamObject(const JsonValue &root)
 bool isTokenChar(unsigned char c)
 {
 	return std::isalnum(c) || c == '_' || c == '-' || c == '.';
+}
+
+bool startsWithLabel(const std::string &text, const std::string &label)
+{
+	if (label.empty() || text.size() < label.size())
+		return false;
+	for (size_t i = 0; i < label.size(); ++i) {
+		if (std::tolower(static_cast<unsigned char>(text[i])) !=
+		    std::tolower(static_cast<unsigned char>(label[i])))
+			return false;
+	}
+	if (text.size() == label.size())
+		return true;
+	return !std::isalnum(static_cast<unsigned char>(text[label.size()]));
+}
+
+std::string joinList(const std::vector<std::string> &items)
+{
+	if (items.empty())
+		return {};
+	if (items.size() == 1)
+		return items[0];
+	if (items.size() == 2)
+		return items[0] + " and " + items[1];
+	std::string out;
+	for (size_t i = 0; i < items.size(); ++i) {
+		if (i > 0)
+			out += (i + 1 == items.size()) ? " and " : ", ";
+		out += items[i];
+	}
+	return out;
+}
+
+std::string formatTargetError(const std::string &label, const std::string &rawError)
+{
+	std::string msg = trim(rawError);
+	if (!startsWithLabel(msg, label))
+		msg = label + ": " + msg;
+	if (!msg.empty() && msg.back() != '.' && msg.back() != '!' && msg.back() != '?')
+		msg.push_back('.');
+	return msg;
+}
+
+std::string joinParts(const std::vector<std::string> &parts)
+{
+	std::string out;
+	for (size_t i = 0; i < parts.size(); ++i) {
+		if (i > 0)
+			out.push_back(' ');
+		out += parts[i];
+	}
+	return out;
 }
 
 } // namespace
@@ -863,6 +935,80 @@ bool matchesRestreamService(const std::string &serviceType, const std::string &o
 	if (view.keyId.empty() || obsKeyId.empty() || obsKeyId != view.keyId)
 		return false;
 	return !matchingServerName(obsServerUrl, view).empty();
+}
+
+std::string summarizeTitleSync(const RestreamView &view)
+{
+	if (view.locked)
+		return {};
+
+	if (trim(view.title).empty()) {
+		std::vector<std::string> parts = {"Stream title cleared."};
+		for (const auto &target : view.targets) {
+			if (!target.info.hasInfo || target.info.sentError.empty())
+				continue;
+			const std::string label = target.name.empty() ? target.platform : target.name;
+			parts.push_back(formatTargetError(label, target.info.sentError));
+		}
+		return joinParts(parts);
+	}
+
+	bool anyInfo = false;
+	for (const auto &target : view.targets) {
+		if (target.info.hasInfo) {
+			anyInfo = true;
+			break;
+		}
+	}
+	if (!anyInfo)
+		return "Saved in StormClip.";
+
+	std::vector<std::string> updated;
+	std::vector<std::string> failed;
+	std::vector<std::string> pending;
+	std::vector<std::string> ownTitle;
+	std::vector<std::string> needsConnect;
+	std::vector<std::string> manual;
+
+	for (const auto &target : view.targets) {
+		if (!target.info.hasInfo)
+			continue;
+		const std::string label = target.name.empty() ? target.platform : target.name;
+		if (!target.info.ownTitle.empty()) {
+			ownTitle.push_back(label);
+		} else if (!target.info.sentError.empty()) {
+			failed.push_back(formatTargetError(label, target.info.sentError));
+		} else if (target.info.connected && target.info.sent) {
+			updated.push_back(label);
+		} else if (target.info.connected) {
+			pending.push_back(label);
+		} else if (target.info.linkedForClips || target.info.connectable) {
+			needsConnect.push_back(label);
+		} else {
+			manual.push_back(label);
+		}
+	}
+
+	std::vector<std::string> parts;
+	if (!updated.empty())
+		parts.push_back("Updated " + joinList(updated) + ".");
+	else if (failed.empty())
+		parts.push_back("Saved in StormClip only.");
+
+	for (const auto &msg : failed)
+		parts.push_back(msg);
+
+	if (!pending.empty())
+		parts.push_back("Not sent to " + joinList(pending) + " yet.");
+	if (!ownTitle.empty())
+		parts.push_back(joinList(ownTitle) +
+				(ownTitle.size() == 1 ? " keeps its own title." : " keep their own titles."));
+	if (!needsConnect.empty())
+		parts.push_back("Connect " + joinList(needsConnect) + " in StormClip Dashboard to sync titles.");
+	if (!manual.empty())
+		parts.push_back(joinList(manual) + " must be set manually.");
+
+	return joinParts(parts);
 }
 
 std::optional<LiveRecording> pickActiveRecording(const std::vector<LiveRecording> &recordings)

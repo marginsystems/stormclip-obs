@@ -186,7 +186,7 @@ namespace stormclip {
             nsReq.HTTPMethod = [NSString stringWithUTF8String:request.method.c_str()];
             nsReq.timeoutInterval = kTimeoutSeconds;
             [nsReq setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-            [nsReq setValue:@"StormClip-OBS/0.2.0" forHTTPHeaderField:@"User-Agent"];
+            [nsReq setValue:@"StormClip-OBS/0.2.1" forHTTPHeaderField:@"User-Agent"];
             if (!request.bearerToken.empty()) {
                 std::string auth = "Bearer " + request.bearerToken;
                 [nsReq setValue:[NSString stringWithUTF8String:auth.c_str()] forHTTPHeaderField:@"Authorization"];

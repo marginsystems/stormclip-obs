@@ -97,7 +97,7 @@ HttpResponse executeSync(const HttpRequest &request)
 	if (path.empty())
 		path = L"/";
 
-	HINTERNET session = WinHttpOpen(L"StormClip-OBS/0.2.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+	HINTERNET session = WinHttpOpen(L"StormClip-OBS/0.2.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
 					WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 	if (!session) {
 		resp.error = "Could not open HTTP session";

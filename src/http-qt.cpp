@@ -82,7 +82,7 @@ void httpSend(HttpRequest request, HttpCallback onDone)
 	QNetworkRequest qreq(QUrl(QString::fromUtf8(request.url.c_str())));
 	qreq.setTransferTimeout(kTimeoutMs);
 	qreq.setRawHeader("Accept", "application/json");
-	qreq.setRawHeader("User-Agent", "StormClip-OBS/0.2.0");
+	qreq.setRawHeader("User-Agent", "StormClip-OBS/0.2.1");
 	if (!request.bearerToken.empty())
 		qreq.setRawHeader("Authorization",
 				  QByteArray("Bearer ") + QByteArray::fromStdString(request.bearerToken));

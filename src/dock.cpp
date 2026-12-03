@@ -878,6 +878,8 @@ void Dock::updateRestreamUi()
 		chip->setProperty("state", QString::fromLatin1(chipState));
 		if (!target.error.empty())
 			chip->setToolTip(QString::fromStdString(target.error));
+		else if (!target.info.sentError.empty())
+			chip->setToolTip(QString::fromStdString(target.info.sentError));
 		else if (!target.channelName.empty())
 			chip->setToolTip(QString::fromStdString(target.channelName));
 		targetsLayout_->addWidget(chip);
@@ -1492,14 +1494,25 @@ void Dock::saveStreamTitle()
 					return;
 				}
 				if (resp.status == 200) {
-					if (self->titleInput_->text().trimmed().toStdString() == sentTitle)
-						self->titleEdited_ = false;
-					if (auto view = parseRestreamView(resp.body)) {
+					auto view = parseRestreamView(resp.body);
+					if (view && view->locked) {
 						++self->restreamSeq_;
 						self->restreamView_ = std::move(*view);
+						self->accountNote_->setText(QString());
+						self->updateRestreamUi();
+						self->updateHeaderBadge();
+					} else if (view && view->hasTitle) {
+						if (self->titleInput_->text().trimmed().toStdString() == sentTitle)
+							self->titleEdited_ = false;
+						++self->restreamSeq_;
+						self->restreamView_ = std::move(*view);
+						self->accountNote_->setText(QString::fromStdString(
+							summarizeTitleSync(*self->restreamView_)));
+						self->updateRestreamUi();
+					} else {
+						self->accountNote_->setText(
+							tr_("Dock.NetworkFailed").arg(QStringLiteral("bad response")));
 					}
-					self->accountNote_->setText(tr_("Dock.TitleSaved"));
-					self->updateRestreamUi();
 					return;
 				}
 				const std::string err = parseErrorMessage(resp.body);

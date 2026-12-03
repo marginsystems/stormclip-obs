@@ -235,6 +235,146 @@ void testBodiesApiKeyAndRedaction()
 	check(redacted.find("?pass=[redacted]") != std::string::npos, "pass marker present");
 }
 
+void testTitleSyncParsingAndSummary()
+{
+	// 1. Both Twitch and Kick connected and synced, YouTube manual
+	const std::string syncedJson = R"({
+		"server": "rtmp://ny.stormclip.live/live",
+		"title": "Ranked grind",
+		"targets": [
+			{"platform": "twitch", "name": "Twitch", "saved": true, "on": true, "info": {"title": null, "connectable": true, "account": {"name": "foo"}, "sent": {"at": 1764601234000}}},
+			{"platform": "kick", "name": "Kick", "saved": true, "on": true, "info": {"title": null, "connectable": true, "account": {"name": "bar"}, "sent": {"at": 1764601235000}}},
+			{"platform": "youtube", "name": "YouTube", "saved": true, "on": true, "info": {"title": null, "connectable": false, "account": null}}
+		]
+	})";
+	auto synced = stormclip::parseRestreamView(syncedJson);
+	check(synced.has_value(), "synced view parses");
+	if (synced) {
+		check(synced->targets[0].info.hasInfo && synced->targets[0].info.connected &&
+			      synced->targets[0].info.sent && synced->targets[0].info.sentAtMs == 1764601234000LL,
+		      "twitch target info parsed");
+		check(!synced->targets[2].info.connectable && !synced->targets[2].info.connected,
+		      "youtube target info parsed");
+		check(stormclip::summarizeTitleSync(*synced) ==
+			      "Updated Twitch and Kick. YouTube must be set manually.",
+		      "synced + manual summary");
+	}
+
+	// 2. Clips-only / unconnected Twitch & Kick + YouTube manual -> never claims Updated
+	const std::string unconnectedJson = R"({
+		"server": "rtmp://ny.stormclip.live/live",
+		"title": "Evening stream",
+		"targets": [
+			{"platform": "twitch", "name": "Twitch", "saved": true, "on": true, "info": {"title": null, "connectable": true, "account": null, "linked": {"name": "foo"}}},
+			{"platform": "kick", "name": "Kick", "saved": true, "on": true, "info": {"title": null, "connectable": true, "account": null}},
+			{"platform": "youtube", "name": "YouTube", "saved": true, "on": true, "info": {"title": null, "connectable": false, "account": null}}
+		]
+	})";
+	auto unconnected = stormclip::parseRestreamView(unconnectedJson);
+	check(unconnected.has_value(), "unconnected view parses");
+	if (unconnected) {
+		check(unconnected->targets[0].info.linkedForClips && !unconnected->targets[0].info.connected,
+		      "linked-for-clips parsed");
+		check(stormclip::summarizeTitleSync(*unconnected) ==
+			      "Saved in StormClip only. Connect Twitch and Kick in StormClip Dashboard to sync titles. "
+			      "YouTube must be set manually.",
+		      "unconnected summary reports Saved in StormClip only");
+	}
+
+	// 3. Partial success + revoked token (account null, sent.error present without duplicate prefix/period)
+	const std::string revokedJson = R"({
+		"server": "rtmp://ny.stormclip.live/live",
+		"title": "Patch day",
+		"targets": [
+			{"platform": "twitch", "name": "Twitch", "saved": true, "on": true, "info": {"title": null, "connectable": true, "account": {"name": "foo"}, "sent": {"at": 1000}}},
+			{"platform": "kick", "name": "Kick", "saved": true, "on": true, "info": {"title": null, "connectable": true, "account": null, "sent": {"at": 1001, "error": "Kick took StormClip's access away. Connect Kick again."}}},
+			{"platform": "youtube", "name": "YouTube", "saved": true, "on": true, "info": {"title": null, "connectable": false, "account": null}}
+		]
+	})";
+	auto revoked = stormclip::parseRestreamView(revokedJson);
+	check(revoked.has_value(), "revoked view parses");
+	if (revoked) {
+		check(!revoked->targets[1].info.connected &&
+			      revoked->targets[1].info.sentError ==
+				      "Kick took StormClip's access away. Connect Kick again.",
+		      "revoked sent.error parsed even with account null");
+		check(stormclip::summarizeTitleSync(*revoked) ==
+			      "Updated Twitch. Kick took StormClip's access away. Connect Kick again. YouTube must be set manually.",
+		      "revoked token error surfaced cleanly without duplicate prefix or period");
+	}
+
+	// 4. Platform errors without label prefix or trailing period
+	const std::string failedJson = R"({
+		"server": "rtmp://ny.stormclip.live/live",
+		"title": "Too long title",
+		"targets": [
+			{"platform": "twitch", "name": "Twitch", "saved": true, "on": true, "info": {"title": null, "connectable": true, "account": {"name": "foo"}, "sent": {"at": 1000, "error": "Title too long"}}},
+			{"platform": "kick", "name": "Kick", "saved": true, "on": true, "info": {"title": null, "connectable": true, "account": {"name": "bar"}, "sent": {"at": 1000, "error": "Rate limited"}}}
+		]
+	})";
+	auto failedView = stormclip::parseRestreamView(failedJson);
+	check(failedView.has_value(), "failed view parses");
+	if (failedView) {
+		check(stormclip::summarizeTitleSync(*failedView) == "Twitch: Title too long. Kick: Rate limited.",
+		      "prefixes errors lacking platform name and ensures single trailing period");
+	}
+
+	// 5. Custom per-destination title override + pending connected target
+	const std::string overrideJson = R"({
+		"server": "rtmp://ny.stormclip.live/live",
+		"title": "Shared title",
+		"targets": [
+			{"platform": "twitch", "name": "Twitch", "saved": true, "on": true, "info": {"title": "Custom Twitch title", "connectable": true, "account": {"name": "foo"}, "sent": {"at": 1000}}},
+			{"platform": "kick", "name": "Kick", "saved": true, "on": true, "info": {"title": null, "connectable": true, "account": {"name": "bar"}}},
+			{"platform": "youtube", "name": "YouTube", "saved": true, "on": true, "info": {"title": null, "connectable": false, "account": null}}
+		]
+	})";
+	auto overrideView = stormclip::parseRestreamView(overrideJson);
+	check(overrideView.has_value(), "override view parses");
+	if (overrideView) {
+		check(overrideView->targets[0].info.ownTitle == "Custom Twitch title", "ownTitle parsed");
+		check(stormclip::summarizeTitleSync(*overrideView) ==
+			      "Saved in StormClip only. Not sent to Kick yet. Twitch keeps its own title. YouTube must be set manually.",
+		      "custom own title and pending target reported accurately");
+	}
+
+	// 6. Empty title cleared (with and without platform errors), locked view, and missing title field
+	stormclip::RestreamView emptyTitle;
+	emptyTitle.hasTitle = true;
+	emptyTitle.title = "   ";
+	check(stormclip::summarizeTitleSync(emptyTitle) == "Stream title cleared.", "empty title cleared summary");
+
+	const std::string clearedWithErrorJson = R"({
+		"server": "rtmp://ny.stormclip.live/live",
+		"title": "",
+		"targets": [
+			{"platform": "kick", "name": "Kick", "saved": true, "on": true, "info": {"title": null, "connectable": true, "account": null, "sent": {"at": 1001, "error": "Kick took StormClip's access away. Connect Kick again."}}}
+		]
+	})";
+	auto clearedWithError = stormclip::parseRestreamView(clearedWithErrorJson);
+	check(clearedWithError.has_value() && clearedWithError->hasTitle, "empty string title sets hasTitle");
+	if (clearedWithError) {
+		check(stormclip::summarizeTitleSync(*clearedWithError) ==
+			      "Stream title cleared. Kick took StormClip's access away. Connect Kick again.",
+		      "empty title still surfaces platform sentError");
+	}
+
+	auto missingTitle = stormclip::parseRestreamView(R"({"server":"rtmp://a/b","targets":[]})");
+	check(missingTitle.has_value() && !missingTitle->hasTitle, "omitted title leaves hasTitle false");
+
+	auto lockedView = stormclip::parseRestreamView(R"({"locked": true})");
+	check(lockedView.has_value() && lockedView->locked && !lockedView->hasTitle &&
+		      stormclip::summarizeTitleSync(*lockedView).empty(),
+	      "locked view leaves hasTitle false and empty summary");
+
+	stormclip::RestreamView legacyView;
+	legacyView.hasTitle = true;
+	legacyView.title = "Hello";
+	legacyView.targets.push_back({"twitch", "Twitch", true, true, "", "", "", {}});
+	check(stormclip::summarizeTitleSync(legacyView) == "Saved in StormClip.",
+	      "fallback when server omits info objects");
+}
+
 } // namespace
 
 int main()
@@ -244,6 +384,7 @@ int main()
 	testParseLiveAndClip();
 	testServiceMatchingAndValidation();
 	testBodiesApiKeyAndRedaction();
+	testTitleSyncParsingAndSummary();
 	if (failed > 0) {
 		std::cerr << failed << " check(s) failed\n";
 		return EXIT_FAILURE;

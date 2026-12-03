@@ -33,6 +33,17 @@ struct ServerChoice {
 	std::string url;
 };
 
+struct RestreamTargetInfo {
+	bool hasInfo = false;
+	std::string ownTitle;
+	bool connectable = false;
+	bool connected = false;
+	bool linkedForClips = false;
+	bool sent = false;
+	int64_t sentAtMs = 0;
+	std::string sentError;
+};
+
 struct RestreamTarget {
 	std::string platform; // "twitch", "kick", "youtube"
 	std::string name;
@@ -41,6 +52,7 @@ struct RestreamTarget {
 	std::string status; // "", "starting", "live", "reconnecting", "error"
 	std::string error;
 	std::string channelName;
+	RestreamTargetInfo info;
 };
 
 struct RestreamView {
@@ -54,6 +66,7 @@ struct RestreamView {
 	std::string video;
 	int kbps = 0;
 	std::string error;
+	bool hasTitle = false;
 	std::string title;
 	std::vector<RestreamTarget> targets;
 };
@@ -126,6 +139,9 @@ std::string matchingServerName(const std::string &obsServerUrl, const RestreamVi
  */
 bool matchesRestreamService(const std::string &serviceType, const std::string &obsServerUrl,
 			    const std::string &obsKeyId, const RestreamView &view);
+
+/** Summarize per-destination title sync results from a RestreamView returned by PUT /v1/restream/title. */
+std::string summarizeTitleSync(const RestreamView &view);
 
 /** Pick the best active recording to clip from GET /v1/live (active restream recording first, then any active). */
 std::optional<LiveRecording> pickActiveRecording(const std::vector<LiveRecording> &recordings);
