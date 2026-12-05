@@ -413,6 +413,38 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	clipLayout->addWidget(hotkeyHint);
 	body->addWidget(clipCard_);
 
+	// Card 4: Clean Clip Audio (Enhanced RTMP v2 multitrack via OBS Custom Server VOD Track)
+	QVBoxLayout *cleanLayout = nullptr;
+	auto *cleanCard = makeCard(content, &cleanLayout);
+
+	auto *cleanHeader = new QHBoxLayout();
+	cleanHeader->setSpacing(6);
+	cleanHeader->addWidget(makeSectionHeader(tr_("Dock.SectionCleanAudio"), cleanCard));
+	cleanHeader->addStretch(1);
+	cleanBadge_ = new QLabel(tr_("Dock.BadgeOff"), cleanCard);
+	cleanBadge_->setObjectName(QStringLiteral("scBadge"));
+	cleanHeader->addWidget(cleanBadge_);
+	cleanLayout->addLayout(cleanHeader);
+
+	cleanStatus_ = new SwapLabel(cleanCard);
+	cleanStatus_->setSecondary(true);
+	cleanToggleBtn_ = new QPushButton(tr_("Dock.CleanAudioEnable"), cleanCard);
+	cleanToggleBtn_->setObjectName(QStringLiteral("scSecondaryBtn"));
+	cleanNote_ = new SwapLabel(cleanCard);
+	cleanNote_->setSecondary(true);
+
+	cleanSourcesBox_ = new QWidget(cleanCard);
+	cleanSourcesLayout_ = new QVBoxLayout(cleanSourcesBox_);
+	cleanSourcesLayout_->setContentsMargins(0, 2, 0, 0);
+	cleanSourcesLayout_->setSpacing(4);
+	cleanSourcesBox_->setVisible(false);
+
+	cleanLayout->addWidget(cleanStatus_);
+	cleanLayout->addWidget(cleanToggleBtn_);
+	cleanLayout->addWidget(cleanSourcesBox_);
+	cleanLayout->addWidget(cleanNote_);
+	body->addWidget(cleanCard);
+
 	body->addStretch(1);
 	scroll->setWidget(content);
 	outer->addWidget(scroll, 1);
@@ -431,6 +463,7 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	connect(pollTimer_, &QTimer::timeout, this, &Dock::syncCloud);
 
 	connect(button_, &QPushButton::clicked, this, &Dock::apply);
+	connect(cleanToggleBtn_, &QPushButton::clicked, this, &Dock::toggleCleanAudio);
 	connect(refreshBtn_, &QPushButton::clicked, this, &Dock::syncCloud);
 	connect(connectBtn_, &QPushButton::clicked, this, &Dock::connectAccount);
 	connect(apiKeyInput_, &QLineEdit::returnPressed, this, &Dock::connectAccount);
@@ -638,6 +671,18 @@ void Dock::applyStyle()
 	border-color: rgba(239, 68, 68, 0.45);
 	color: #fca5a5;
 }
+#stormclipDock #scCleanCheck {
+	font-size: 12px;
+	spacing: 6px;
+}
+#stormclipDock #scCleanTag {
+	font-size: 10px;
+	font-weight: 600;
+	color: rgba(160, 168, 180, 0.72);
+}
+#stormclipDock #scCleanTag[state="excluded"] {
+	color: #fbbf24;
+}
 )"));
 }
 
@@ -668,6 +713,10 @@ void Dock::prepareShutdown()
 		linkRestreamBtn_->setEnabled(false);
 	if (clipBtn_)
 		clipBtn_->setEnabled(false);
+	if (cleanToggleBtn_)
+		cleanToggleBtn_->setEnabled(false);
+	if (cleanSourcesBox_)
+		cleanSourcesBox_->setEnabled(false);
 }
 
 std::string Dock::apiBaseUrl() const
@@ -707,7 +756,9 @@ void Dock::refresh()
 	const Current current = readCurrent();
 	if (!lastProfile_.empty() && current.profile != lastProfile_) {
 		pendingRestart_ = false;
+		cleanPendingRestart_ = false;
 		note_->setText(QString());
+		cleanNote_->setText(QString());
 	}
 	lastProfile_ = current.profile;
 
@@ -718,6 +769,7 @@ void Dock::refresh()
 		button_->setVisible(true);
 		button_->setEnabled(false);
 		updateHeaderBadge();
+		updateCleanAudioUi();
 		updateRestreamUi();
 		updateClipUi();
 		updatePollInterval();
@@ -744,9 +796,161 @@ void Dock::refresh()
 		note_->setText(QString());
 
 	updateHeaderBadge();
+	updateCleanAudioUi();
 	updateRestreamUi();
 	updateClipUi();
 	updatePollInterval();
+}
+
+void Dock::refreshCleanAudio()
+{
+	if (applying_ || shuttingDown_)
+		return;
+	updateCleanAudioUi();
+}
+
+void Dock::updateCleanAudioUi()
+{
+	if (!cleanBadge_ || !cleanStatus_ || !cleanToggleBtn_ || !cleanSourcesBox_ || !cleanSourcesLayout_)
+		return;
+
+	const CleanAudioState st = readCleanAudio();
+	cleanStreamTrack_ = st.streamTrack;
+	cleanAudioTrack_ = st.cleanTrack;
+	cleanAudioEnabled_ = st.enabled;
+
+	const bool activeOn = st.enabled && !cleanPendingRestart_;
+	setBadgeState(cleanBadge_, tr_(activeOn ? "Dock.BadgeOn" : "Dock.BadgeOff"), activeOn ? "ready" : "");
+	cleanToggleBtn_->setText(tr_(st.enabled ? "Dock.CleanAudioDisable" : "Dock.CleanAudioEnable"));
+	cleanToggleBtn_->setEnabled(!st.busy && !applying_);
+
+	if (!st.onStormClipProfile) {
+		cleanStatus_->setText(tr_("Dock.CleanAudioProfileHint"));
+		cleanSourcesBox_->setVisible(false);
+		return;
+	}
+
+	if (!st.enabled) {
+		cleanStatus_->setText(tr_("Dock.CleanAudioOffHint").arg(st.cleanKbps));
+		cleanSourcesBox_->setVisible(false);
+		return;
+	}
+
+	int excludedCount = 0;
+	for (const AudioSourceEntry &src : st.sources) {
+		if (src.excludedFromClips)
+			excludedCount++;
+	}
+	if (excludedCount > 0) {
+		cleanStatus_->setText(tr_(excludedCount == 1 ? "Dock.CleanAudioActiveOne" : "Dock.CleanAudioActiveMany")
+					      .arg(st.cleanTrack)
+					      .arg(st.cleanKbps)
+					      .arg(excludedCount));
+	} else {
+		cleanStatus_->setText(tr_("Dock.CleanAudioActivePick").arg(st.cleanTrack).arg(st.cleanKbps));
+	}
+
+	ScopeReset guard{updatingCleanSources_};
+	updatingCleanSources_ = true;
+	while (QLayoutItem *item = cleanSourcesLayout_->takeAt(0)) {
+		if (QWidget *w = item->widget()) {
+			w->hide();
+			w->setParent(nullptr);
+			w->deleteLater();
+		}
+		delete item;
+	}
+
+	if (st.sources.empty()) {
+		auto *empty = new QLabel(tr_("Dock.CleanAudioNoSources"), cleanSourcesBox_);
+		empty->setObjectName(QStringLiteral("scHint"));
+		empty->setWordWrap(true);
+		cleanSourcesLayout_->addWidget(empty);
+	} else {
+		auto *hdr = new QLabel(tr_("Dock.CleanAudioSourcesLabel"), cleanSourcesBox_);
+		hdr->setObjectName(QStringLiteral("scHint"));
+		hdr->setWordWrap(true);
+		cleanSourcesLayout_->addWidget(hdr);
+
+		for (const AudioSourceEntry &src : st.sources) {
+			auto *row = new QWidget(cleanSourcesBox_);
+			auto *rowLayout = new QHBoxLayout(row);
+			rowLayout->setContentsMargins(0, 0, 0, 0);
+			rowLayout->setSpacing(6);
+
+			auto *cb = new QCheckBox(QString::fromStdString(src.name), row);
+			cb->setObjectName(QStringLiteral("scCleanCheck"));
+			cb->setChecked(src.excludedFromClips);
+
+			auto *tag = new QLabel(tr_(audioSourceTagKey(src.onStreamTrack, src.excludedFromClips)), row);
+			tag->setObjectName(QStringLiteral("scCleanTag"));
+			if (src.excludedFromClips)
+				tag->setProperty("state", QStringLiteral("excluded"));
+
+			rowLayout->addWidget(cb, 1);
+			rowLayout->addWidget(tag);
+			cleanSourcesLayout_->addWidget(row);
+
+			const std::string nameCopy = src.name;
+			connect(cb, &QCheckBox::toggled, this, [this, nameCopy](bool checked) {
+				if (updatingCleanSources_ || shuttingDown_)
+					return;
+				if (!setAudioSourceExcludedFromClips(nameCopy, cleanStreamTrack_, cleanAudioTrack_,
+								     checked)) {
+					cleanNote_->setText(tr_("Dock.CleanAudioSourceFailed"));
+				} else if (cleanNote_->text() == tr_("Dock.CleanAudioSourceFailed")) {
+					cleanNote_->setText(QString());
+				}
+				// Defer rebuilding rows until after QCheckBox::toggled unwinds.
+				QMetaObject::invokeMethod(this, "refreshCleanAudio", Qt::QueuedConnection);
+			});
+		}
+	}
+	cleanSourcesBox_->setVisible(true);
+}
+
+void Dock::toggleCleanAudio()
+{
+	if (applying_ || shuttingDown_)
+		return;
+	applying_ = true;
+	cleanToggleBtn_->setEnabled(false);
+	const bool wantEnable = !cleanAudioEnabled_;
+	CleanAudioResult res;
+	{
+		ScopeReset reset{applying_};
+		res = setCleanAudioEnabled(wantEnable);
+	}
+	if (shuttingDown_)
+		return;
+
+	cleanPendingRestart_ = res.outcome == CleanAudioOutcome::AppliedAfterRestart ||
+			       res.outcome == CleanAudioOutcome::FailedInPlace;
+	switch (res.outcome) {
+	case CleanAudioOutcome::Applied:
+		if (!wantEnable)
+			cleanNote_->setText(tr_("Dock.CleanAudioDisabled"));
+		else if (res.previousProfile.empty())
+			cleanNote_->setText(tr_("Dock.CleanAudioEnabled"));
+		else
+			cleanNote_->setText(
+				tr_("Dock.CleanAudioEnabledKept").arg(QString::fromStdString(res.previousProfile)));
+		break;
+	case CleanAudioOutcome::AppliedAfterRestart:
+		cleanNote_->setText(tr_("Dock.Restart"));
+		break;
+	case CleanAudioOutcome::Busy:
+		cleanNote_->setText(tr_("Dock.Busy"));
+		break;
+	case CleanAudioOutcome::Failed:
+		cleanNote_->setText(tr_("Dock.Failed"));
+		break;
+	case CleanAudioOutcome::FailedInPlace:
+		cleanNote_->setText(tr_("Dock.FailedInPlace"));
+		break;
+	}
+	lastProfile_ = readCurrent().profile;
+	refresh();
 }
 
 void Dock::updateHeaderBadge()

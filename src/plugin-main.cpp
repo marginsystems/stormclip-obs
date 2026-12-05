@@ -41,6 +41,7 @@ const char *const kClipHotkeySaveKey = "stormclip_clip_last_minute_hotkey";
 QPointer<stormclip::Dock> dock;
 bool callbackRegistered = false;
 bool saveCallbackRegistered = false;
+bool sourceSignalsConnected = false;
 bool frontendExited = false;
 obs_hotkey_id clipHotkeyId = OBS_INVALID_HOTKEY_ID;
 
@@ -78,6 +79,28 @@ void onClipHotkey(void *, obs_hotkey_id, obs_hotkey_t *, bool pressed)
 	QMetaObject::invokeMethod(dock, "clipLastMinute", Qt::QueuedConnection);
 }
 
+void onSourceSignal(void *, calldata_t *cd)
+{
+	if (frontendExited || !dock || !cd)
+		return;
+	auto *src = static_cast<obs_source_t *>(calldata_ptr(cd, "source"));
+	if (!src || (obs_source_get_output_flags(src) & OBS_SOURCE_AUDIO) == 0)
+		return;
+	QMetaObject::invokeMethod(dock, "refreshCleanAudio", Qt::QueuedConnection);
+}
+
+void disconnectSourceSignals()
+{
+	if (!sourceSignalsConnected)
+		return;
+	if (signal_handler_t *sh = obs_get_signal_handler()) {
+		signal_handler_disconnect(sh, "source_create", onSourceSignal, nullptr);
+		signal_handler_disconnect(sh, "source_destroy", onSourceSignal, nullptr);
+		signal_handler_disconnect(sh, "source_rename", onSourceSignal, nullptr);
+	}
+	sourceSignalsConnected = false;
+}
+
 void onSave(obs_data_t *saveData, bool saving, void *)
 {
 	if (!saveData || clipHotkeyId == OBS_INVALID_HOTKEY_ID)
@@ -99,6 +122,7 @@ void onFrontendEvent(enum obs_frontend_event event, void *)
 		if (dock)
 			dock->prepareShutdown();
 		stormclip::httpShutdown();
+		disconnectSourceSignals();
 		if (saveCallbackRegistered) {
 			obs_frontend_remove_save_callback(onSave, nullptr);
 			saveCallbackRegistered = false;
@@ -111,6 +135,11 @@ void onFrontendEvent(enum obs_frontend_event event, void *)
 			obs_frontend_remove_event_callback(onFrontendEvent, nullptr);
 			callbackRegistered = false;
 		}
+		break;
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED:
+	case OBS_FRONTEND_EVENT_SCENE_CHANGED:
+		if (dock)
+			QMetaObject::invokeMethod(dock, "refreshCleanAudio", Qt::QueuedConnection);
 		break;
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
 	case OBS_FRONTEND_EVENT_PROFILE_CHANGED:
@@ -183,6 +212,12 @@ bool obs_module_load(void)
 						    onClipHotkey, nullptr);
 	obs_frontend_add_save_callback(onSave, nullptr);
 	saveCallbackRegistered = true;
+	if (signal_handler_t *sh = obs_get_signal_handler()) {
+		signal_handler_connect(sh, "source_create", onSourceSignal, nullptr);
+		signal_handler_connect(sh, "source_destroy", onSourceSignal, nullptr);
+		signal_handler_connect(sh, "source_rename", onSourceSignal, nullptr);
+		sourceSignalsConnected = true;
+	}
 	obs_frontend_add_event_callback(onFrontendEvent, nullptr);
 	callbackRegistered = true;
 	obs_log(LOG_INFO, "loaded (version %s)", PLUGIN_VERSION);
@@ -196,6 +231,7 @@ void obs_module_unload(void)
 		if (dock)
 			dock->prepareShutdown();
 		stormclip::httpShutdown();
+		disconnectSourceSignals();
 		if (saveCallbackRegistered) {
 			obs_frontend_remove_save_callback(onSave, nullptr);
 			saveCallbackRegistered = false;

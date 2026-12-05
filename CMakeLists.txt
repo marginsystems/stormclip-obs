@@ -55,6 +55,8 @@ target_sources(
   PRIVATE
     src/api-model.cpp
     src/api-model.hpp
+    src/clean-audio.cpp
+    src/clean-audio.hpp
     src/dock.cpp
     src/dock.hpp
     src/http.hpp

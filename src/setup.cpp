@@ -28,6 +28,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <unordered_set>
 #include <vector>
 
 namespace stormclip {
@@ -502,6 +503,186 @@ ServiceOutcome applyRestreamService(const std::string &serverUrl, const std::str
 	obs_frontend_set_streaming_service(service);
 	obs_frontend_save_streaming_service();
 	return ServiceOutcome::Applied;
+}
+
+CleanAudioState readCleanAudio()
+{
+	CleanAudioState state;
+	state.busy = busy();
+	state.onStormClipProfile = (currentProfile() == kProfileName);
+	if (!state.onStormClipProfile)
+		return state;
+
+	config_t *config = obs_frontend_get_profile_config();
+	config_t *userCfg = obs_frontend_get_user_config();
+	if (!config)
+		return state;
+
+	const bool customVod = userCfg && config_get_bool(userCfg, "General", "EnableCustomServerVodTrack");
+	if (advancedMode(config)) {
+		state.streamTrack =
+			normalizeTrackIndex(static_cast<int>(config_get_int(config, "AdvOut", "TrackIndex")));
+		const int rawVod = static_cast<int>(config_get_int(config, "AdvOut", "VodTrackIndex"));
+		const bool vodOn = config_get_bool(config, "AdvOut", "VodTrackEnabled");
+		state.cleanTrack = pickCleanTrackIndex(state.streamTrack, rawVod);
+		const int configuredKbps =
+			static_cast<int>(config_get_uint(config, "AdvOut", trackBitrateKey(state.cleanTrack).c_str()));
+		state.cleanKbps = configuredKbps > 0 ? configuredKbps : kCleanAudioKbps;
+		state.enabled = customVod && vodOn && rawVod >= kMinAudioTrack && rawVod <= kMaxAudioTrack &&
+				rawVod != state.streamTrack;
+	} else {
+		state.streamTrack = 1;
+		state.cleanTrack = 2;
+		// In Simple mode, OBS encodes audioArchive at SimpleOutput/ABitrate (default 160 kbps).
+		const int simpleKbps = static_cast<int>(config_get_uint(config, "SimpleOutput", "ABitrate"));
+		state.cleanKbps = simpleKbps > 0 ? simpleKbps : Preset().audioKbps;
+		state.enabled = customVod && config_get_bool(config, "SimpleOutput", "VodTrackEnabled");
+	}
+
+	struct EnumCtx {
+		int streamTrack = 1;
+		int cleanTrack = 2;
+		std::unordered_set<std::string> seen;
+		std::vector<AudioSourceEntry> *out = nullptr;
+	};
+	EnumCtx ctx{state.streamTrack, state.cleanTrack, {}, &state.sources};
+	obs_enum_sources(
+		[](void *param, obs_source_t *source) -> bool {
+			auto *c = static_cast<EnumCtx *>(param);
+			if (!source || obs_source_get_type(source) != OBS_SOURCE_TYPE_INPUT)
+				return true;
+			if ((obs_source_get_output_flags(source) & OBS_SOURCE_AUDIO) == 0)
+				return true;
+			const char *nameRaw = obs_source_get_name(source);
+			if (!nameRaw || !*nameRaw)
+				return true;
+			std::string name(nameRaw);
+			if (!c->seen.insert(name).second)
+				return true;
+			const uint32_t mixers = obs_source_get_audio_mixers(source);
+			AudioSourceEntry entry;
+			entry.name = std::move(name);
+			entry.mixers = mixers;
+			entry.onStreamTrack = isTrackRouted(mixers, c->streamTrack);
+			entry.excludedFromClips = !isTrackRouted(mixers, c->cleanTrack);
+			entry.likelyMusic = isLikelyMusicSourceName(entry.name);
+			c->out->push_back(std::move(entry));
+			return true;
+		},
+		&ctx);
+	sortAudioSources(state.sources);
+	return state;
+}
+
+CleanAudioResult setCleanAudioEnabled(bool enable)
+{
+	CleanAudioResult result;
+	if (busy()) {
+		result.outcome = CleanAudioOutcome::Busy;
+		return result;
+	}
+
+	const std::string before = currentProfile();
+	const std::vector<std::string> names = profiles();
+	if (before != kProfileName) {
+		result.previousProfile = before;
+		if (std::find(names.begin(), names.end(), kProfileName) != names.end()) {
+			result.reusedExisting = true;
+			obs_frontend_set_current_profile(kProfileName);
+		} else {
+			obs_frontend_duplicate_profile(kProfileName);
+		}
+		if (currentProfile() != kProfileName) {
+			if (!result.previousProfile.empty() && currentProfile() != result.previousProfile)
+				obs_frontend_set_current_profile(result.previousProfile.c_str());
+			result.outcome = CleanAudioOutcome::Failed;
+			return result;
+		}
+	}
+
+	auto backOutClean = [&](CleanAudioResult r) {
+		if (r.previousProfile.empty()) {
+			if (currentProfile() != kProfileName)
+				obs_frontend_set_current_profile(kProfileName);
+			r.outcome = CleanAudioOutcome::FailedInPlace;
+			return r;
+		}
+		r.outcome = CleanAudioOutcome::Failed;
+		if (currentProfile() != r.previousProfile)
+			obs_frontend_set_current_profile(r.previousProfile.c_str());
+		return r;
+	};
+
+	config_t *config = obs_frontend_get_profile_config();
+	config_t *userCfg = obs_frontend_get_user_config();
+	const std::string dir = currentProfileDir();
+	if (!config || dir.empty() || (enable && !userCfg))
+		return backOutClean(result);
+
+	if (enable) {
+		config_set_bool(userCfg, "General", "EnableCustomServerVodTrack", true);
+		if (config_save_safe(userCfg, "tmp", nullptr) != CONFIG_SUCCESS)
+			return backOutClean(result);
+
+		const bool adv = advancedMode(config);
+		if (adv) {
+			const int streamTrack =
+				normalizeTrackIndex(static_cast<int>(config_get_int(config, "AdvOut", "TrackIndex")));
+			const int existingVod = static_cast<int>(config_get_int(config, "AdvOut", "VodTrackIndex"));
+			const int cleanTrack = pickCleanTrackIndex(streamTrack, existingVod);
+
+			config_set_bool(config, "AdvOut", "VodTrackEnabled", true);
+			config_set_int(config, "AdvOut", "VodTrackIndex", cleanTrack);
+			config_set_uint(config, "AdvOut", trackBitrateKey(cleanTrack).c_str(),
+					static_cast<uint64_t>(kCleanAudioKbps));
+		} else {
+			// Simple mode always encodes the VOD track on Track 2 at SimpleOutput/ABitrate; do not write AdvOut keys.
+			config_set_bool(config, "SimpleOutput", "VodTrackEnabled", true);
+		}
+	} else {
+		config_set_bool(config, "SimpleOutput", "VodTrackEnabled", false);
+		config_set_bool(config, "AdvOut", "VodTrackEnabled", false);
+	}
+
+	if (config_save_safe(config, "tmp", nullptr) != CONFIG_SUCCESS)
+		return backOutClean(result);
+
+	const std::string other = pickReloadProfile(config, dir, names, result.previousProfile);
+	if (other.empty()) {
+		result.outcome = CleanAudioOutcome::AppliedAfterRestart;
+		return result;
+	}
+	obs_frontend_set_current_profile(other.c_str());
+	if (currentProfile() != other) {
+		if (currentProfile() != kProfileName)
+			return backOutClean(result);
+		result.outcome = CleanAudioOutcome::AppliedAfterRestart;
+		return result;
+	}
+	obs_frontend_set_current_profile(kProfileName);
+	if (currentProfile() != kProfileName)
+		return backOutClean(result);
+	result.outcome = CleanAudioOutcome::Applied;
+	return result;
+}
+
+bool setAudioSourceExcludedFromClips(const std::string &sourceName, int streamTrack, int cleanTrack, bool excluded)
+{
+	if (sourceName.empty())
+		return false;
+	if (streamTrack < kMinAudioTrack || streamTrack > kMaxAudioTrack || cleanTrack < kMinAudioTrack ||
+	    cleanTrack > kMaxAudioTrack || cleanTrack == streamTrack)
+		return false;
+	OBSSourceAutoRelease src = obs_get_source_by_name(sourceName.c_str());
+	if (!src)
+		return false;
+	const uint32_t current = obs_source_get_audio_mixers(src);
+	const uint32_t next = setTrackRouted(current, cleanTrack, !excluded);
+	if (next != current) {
+		obs_source_set_audio_mixers(src, next);
+		obs_frontend_save();
+	}
+	return true;
 }
 
 } // namespace stormclip

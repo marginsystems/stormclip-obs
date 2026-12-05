@@ -23,6 +23,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "api-model.hpp"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -31,6 +32,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QPointer>
 #include <QPushButton>
 #include <QTimer>
+#include <QVBoxLayout>
 #include <QWidget>
 
 #include <atomic>
@@ -60,6 +62,8 @@ public:
 public slots:
 	/** Read OBS again: the profile, encoder, streaming service, and busy state. */
 	void refresh();
+	/** Refresh only the Clean Clip Audio card and audio source exclusion list. */
+	void refreshCleanAudio();
 	/** Load saved account credentials (skipped in offline self-test mode) and poll StormClip. */
 	void loadAccount();
 	/** Refresh StormClip Restream and live recording state from the API. */
@@ -74,6 +78,7 @@ public slots:
 
 private slots:
 	void apply();
+	void toggleCleanAudio();
 	void connectAccount();
 	void disconnectAccount();
 	void linkRestream();
@@ -83,6 +88,7 @@ private slots:
 private:
 	void applyStyle();
 	void updateHeaderBadge();
+	void updateCleanAudioUi();
 	void updateAccountUi();
 	void updateRestreamUi();
 	void updateClipUi();
@@ -135,6 +141,19 @@ private:
 	QPushButton *clipMin5Btn_ = nullptr;
 	QPushButton *clipBtn_ = nullptr;
 	SwapLabel *clipNote_ = nullptr;
+
+	// Clean Clip Audio card
+	QLabel *cleanBadge_ = nullptr;
+	SwapLabel *cleanStatus_ = nullptr;
+	QPushButton *cleanToggleBtn_ = nullptr;
+	SwapLabel *cleanNote_ = nullptr;
+	QWidget *cleanSourcesBox_ = nullptr;
+	QVBoxLayout *cleanSourcesLayout_ = nullptr;
+	int cleanStreamTrack_ = 1;
+	int cleanAudioTrack_ = 2;
+	bool cleanAudioEnabled_ = false;
+	bool cleanPendingRestart_ = false;
+	bool updatingCleanSources_ = false;
 
 	QPointer<QTimer> pollTimer_;
 	QPointer<QTimer> selfTestTimer_;

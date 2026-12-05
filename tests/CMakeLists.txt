@@ -16,3 +16,7 @@ add_test(NAME preset COMMAND preset-test)
 add_executable(api-model-test api-model-test.cpp ../src/api-model.cpp)
 target_include_directories(api-model-test PRIVATE ../src)
 add_test(NAME api-model COMMAND api-model-test)
+
+add_executable(clean-audio-test clean-audio-test.cpp ../src/clean-audio.cpp)
+target_include_directories(clean-audio-test PRIVATE ../src)
+add_test(NAME clean-audio COMMAND clean-audio-test)

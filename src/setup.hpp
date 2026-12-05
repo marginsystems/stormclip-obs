@@ -21,9 +21,11 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #pragma once
 
+#include "clean-audio.hpp"
 #include "preset.hpp"
 
 #include <string>
+#include <vector>
 
 namespace stormclip {
 
@@ -91,5 +93,52 @@ enum class ServiceOutcome {
  * existing StormClip Restream key in the StormClip profile while changing the edge server URL.
  */
 ServiceOutcome applyRestreamService(const std::string &serverUrl, const std::string &streamKey);
+
+/** Snapshot of Clean Clip Audio (OBS Custom Server VOD Track) in the StormClip profile. */
+struct CleanAudioState {
+	/** True only when the StormClip profile is currently active in OBS. */
+	bool onStormClipProfile = false;
+	/** True when StormClip is active, EnableCustomServerVodTrack is on, and a distinct clean track is enabled. */
+	bool enabled = false;
+	/** OBS 1-based live stream audio track (1..6). */
+	int streamTrack = 1;
+	/** OBS 1-based clean clip audio track (1..6, always != streamTrack). */
+	int cleanTrack = 2;
+	/** Configured bitrate for the clean clip audio track (kbps). */
+	int cleanKbps = kCleanAudioKbps;
+	bool busy = false;
+	/** Active audio sources in the current scene collection (empty when another profile is active). */
+	std::vector<AudioSourceEntry> sources;
+};
+
+CleanAudioState readCleanAudio();
+
+enum class CleanAudioOutcome {
+	Applied,
+	AppliedAfterRestart,
+	Busy,
+	Failed,
+	FailedInPlace,
+};
+
+struct CleanAudioResult {
+	CleanAudioOutcome outcome = CleanAudioOutcome::Failed;
+	std::string previousProfile;
+	bool reusedExisting = false;
+};
+
+/**
+ * Enable or disable Clean Clip Audio in the StormClip profile (never modifies any other profile).
+ * Enabling switches to or duplicates into the StormClip profile, sets General/EnableCustomServerVodTrack
+ * in OBS user config, configures the VOD track at 128 kbps on a track distinct from the live stream track,
+ * and reloads the profile through a compatible second profile.
+ */
+CleanAudioResult setCleanAudioEnabled(bool enable);
+
+/**
+ * Route or exclude an OBS audio source on `cleanTrack` (1-based, 1..6) without altering `streamTrack`.
+ * Safe to call live mid-stream. Returns false when tracks collide/are out of range or the source is missing.
+ */
+bool setAudioSourceExcludedFromClips(const std::string &sourceName, int streamTrack, int cleanTrack, bool excluded);
 
 } // namespace stormclip

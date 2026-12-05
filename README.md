@@ -6,7 +6,7 @@ If StormClip for OBS is useful to you, please [star the repository](https://gith
 
 ## What it does today (0.2.1)
 
-It adds a **StormClip** dock to OBS Studio with three cards:
+It adds a **StormClip** dock to OBS Studio with four cards:
 
 1. **Stream preset:** one click (**Use StormClip settings**) makes a profile named `StormClip` as a copy of the profile you are using, and sets stream settings that Twitch, Kick and YouTube all accept:
 
@@ -21,6 +21,7 @@ It adds a **StormClip** dock to OBS Studio with three cards:
 
 2. **StormClip account & Restream ingest:** connect your StormClip account using an API key (`sck_...` from Dashboard → Integrations → API keys, stored in your macOS Keychain or Windows Credential Manager; on Ubuntu it is stored in a user-only (0600) file named `api-key` in OBS's module config folder, not in a keychain), see live Restream relay & Twitch/Kick/YouTube destination status, pick your nearest StormClip edge server, link OBS to StormClip Restream in one click, and update your stream title directly from OBS.
 3. **Instant live clip & OBS hotkey:** trigger a clip of the last `1m`, `2m`, or `5m` of your live StormClip recording right from the dock (the dock offers all three durations). The **StormClip: Clip Last Minute** hotkey in **OBS Settings → Hotkeys** is fixed at `1m` and has no duration choice.
+4. **Clean clip audio (multitrack music exclusion):** one click enables OBS's Custom Server VOD Track (a separate clip audio track distinct from your live stream track, at `128` kbps in Advanced mode or your stream audio bitrate in Simple mode) inside the `StormClip` profile so Restream carries a clean audio track alongside your live mix. Check any music source (such as Spotify or Background Music) in the dock to exclude it from the clip audio track without changing its live stream routing.
 
 Your own profile is never changed. Where the stream goes, your scenes and your audio setup carry over to the new profile as they are. To go back, pick your old profile in OBS's Profile menu.
 
