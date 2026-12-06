@@ -23,6 +23,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "clean-audio.hpp"
 #include "preset.hpp"
+#include "scene-layout.hpp"
 
 #include <string>
 #include <vector>
@@ -140,5 +141,17 @@ CleanAudioResult setCleanAudioEnabled(bool enable);
  * Safe to call live mid-stream. Returns false when tracks collide/are out of range or the source is missing.
  */
 bool setAudioSourceExcludedFromClips(const std::string &sourceName, int streamTrack, int cleanTrack, bool excluded);
+
+/**
+ * Inspect the active OBS Program scene graph (recursively traversing groups and nested scenes,
+ * safe in Studio Mode) and resolve the vertical clip layout with user role overrides applied.
+ */
+ResolvedSceneLayout readCurrentSceneLayout(const RoleOverrides &overrides);
+
+/** Load persisted per-source video role overrides from `scene-roles.json` in OBS module config. */
+RoleOverrides loadSceneRoleOverrides();
+
+/** Persist per-source video role overrides to `scene-roles.json` in OBS module config. */
+bool saveSceneRoleOverrides(const RoleOverrides &overrides);
 
 } // namespace stormclip

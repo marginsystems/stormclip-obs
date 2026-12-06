@@ -63,6 +63,8 @@ target_sources(
     src/plugin-main.cpp
     src/preset.cpp
     src/preset.hpp
+    src/scene-layout.cpp
+    src/scene-layout.hpp
     src/secrets.hpp
     src/setup.cpp
     src/setup.hpp

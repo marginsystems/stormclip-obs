@@ -222,6 +222,9 @@ void testBodiesApiKeyAndRedaction()
 	check(stormclip::buildClipBody(999) == R"({"minutes":60})", "clip body clamps max");
 
 	check(stormclip::isPlausibleApiKey("sck_abcdef123456.secret987654"), "accepts plausible API key");
+	check(stormclip::extractApiKeyPrefix("sck_abcdef123456.secret987654") == "sck_abcdef123456",
+	      "extracts non-secret API key prefix");
+	check(stormclip::extractApiKeyPrefix("sck_nodot").empty(), "empty prefix for malformed key");
 	check(!stormclip::isPlausibleApiKey("sck_nodot"), "rejects key without dot");
 	check(!stormclip::isPlausibleApiKey("not_a_key.12345"), "rejects wrong prefix");
 	check(!stormclip::isPlausibleApiKey("sck_abc.def ghi"), "rejects spaces in API key");

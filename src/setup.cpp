@@ -20,10 +20,13 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "api-model.hpp"
 
+#include <graphics/matrix4.h>
 #include <obs.hpp>
 #include <obs-frontend-api.h>
+#include <obs-module.h>
 #include <util/config-file.h>
 #include <util/dstr.h>
+#include <util/platform.h>
 
 #include <algorithm>
 #include <cstring>
@@ -683,6 +686,218 @@ bool setAudioSourceExcludedFromClips(const std::string &sourceName, int streamTr
 		obs_frontend_save();
 	}
 	return true;
+}
+
+namespace {
+
+constexpr int kMaxSceneDepth = 8;
+const char *const kSceneRolesFile = "scene-roles.json";
+
+Mat4 toMat4(const struct matrix4 &m)
+{
+	Mat4 out;
+	out.m[0] = {m.x.x, m.x.y, m.x.z, m.x.w};
+	out.m[1] = {m.y.x, m.y.y, m.y.z, m.y.w};
+	out.m[2] = {m.z.x, m.z.y, m.z.z, m.z.w};
+	out.m[3] = {m.t.x, m.t.y, m.t.z, m.t.w};
+	return out;
+}
+
+bool isKeyingFilterId(const char *id)
+{
+	if (!id || !*id)
+		return false;
+	return std::strcmp(id, "chroma_key_filter") == 0 || std::strcmp(id, "chroma_key_filter_v2") == 0 ||
+	       std::strcmp(id, "color_key_filter") == 0 || std::strcmp(id, "color_key_filter_v2") == 0 ||
+	       std::strcmp(id, "luma_key_filter") == 0 || std::strcmp(id, "nv_background_removal") == 0 ||
+	       std::strcmp(id, "background_removal") == 0 || std::strcmp(id, "mask_filter") == 0 ||
+	       std::strcmp(id, "mask_filter_v2") == 0;
+}
+
+bool sourceHasKeyingFilter(obs_source_t *source)
+{
+	bool found = false;
+	obs_source_enum_filters(
+		source,
+		[](obs_source_t *, obs_source_t *filter, void *param) {
+			auto *hit = static_cast<bool *>(param);
+			if (*hit || !filter || !obs_source_enabled(filter))
+				return;
+			if (isKeyingFilterId(obs_source_get_id(filter)))
+				*hit = true;
+		},
+		&found);
+	return found;
+}
+
+bool hasBoundsCrop(const struct obs_transform_info &info)
+{
+	return info.crop_to_bounds &&
+	       (info.bounds_type == OBS_BOUNDS_SCALE_OUTER || info.bounds_type == OBS_BOUNDS_SCALE_TO_HEIGHT ||
+		info.bounds_type == OBS_BOUNDS_SCALE_TO_WIDTH);
+}
+
+struct SceneWalkCtx {
+	Mat4 parentTransform;
+	int canvasWidth = 0;
+	int canvasHeight = 0;
+	int depth = 0;
+	int *nextZ = nullptr;
+	std::unordered_set<const obs_source_t *> *ancestors = nullptr;
+	std::vector<SceneVideoItem> *out = nullptr;
+};
+
+bool walkSceneItem(obs_scene_t *, obs_sceneitem_t *item, void *param)
+{
+	auto *ctx = static_cast<SceneWalkCtx *>(param);
+	if (!item || !ctx || !obs_sceneitem_visible(item))
+		return true;
+
+	obs_source_t *src = obs_sceneitem_get_source(item);
+	if (!src)
+		return true;
+
+	struct matrix4 drawM;
+	obs_sceneitem_get_draw_transform(item, &drawM);
+	const Mat4 combinedDraw = multiplyMat4(toMat4(drawM), ctx->parentTransform);
+
+	if (obs_sceneitem_is_group(item)) {
+		if (ctx->depth < kMaxSceneDepth) {
+			SceneWalkCtx child = *ctx;
+			child.parentTransform = combinedDraw;
+			child.depth = ctx->depth + 1;
+			obs_sceneitem_group_enum_items(item, walkSceneItem, &child);
+		}
+		return true;
+	}
+
+	if (obs_source_get_type(src) == OBS_SOURCE_TYPE_SCENE) {
+		if (ctx->depth < kMaxSceneDepth && ctx->ancestors->insert(src).second) {
+			if (obs_scene_t *nested = obs_scene_from_source(src)) {
+				SceneWalkCtx child = *ctx;
+				child.parentTransform = combinedDraw;
+				child.depth = ctx->depth + 1;
+				obs_scene_enum_items(nested, walkSceneItem, &child);
+			}
+			ctx->ancestors->erase(src);
+		}
+		return true;
+	}
+
+	if ((obs_source_get_output_flags(src) & OBS_SOURCE_VIDEO) == 0)
+		return true;
+
+	const uint32_t rawW = obs_source_get_width(src);
+	const uint32_t rawH = obs_source_get_height(src);
+	if (rawW == 0 || rawH == 0)
+		return true;
+
+	struct obs_sceneitem_crop crop = {};
+	obs_sceneitem_get_crop(item, &crop);
+	const uint32_t cropX = static_cast<uint32_t>(std::max(0, crop.left) + std::max(0, crop.right));
+	const uint32_t cropY = static_cast<uint32_t>(std::max(0, crop.top) + std::max(0, crop.bottom));
+	if (cropX >= rawW || cropY >= rawH)
+		return true;
+
+	struct obs_transform_info info = {};
+	obs_sceneitem_get_info2(item, &info);
+	std::optional<Mat4> clipBox;
+	if (hasBoundsCrop(info)) {
+		struct matrix4 boxM;
+		obs_sceneitem_get_box_transform(item, &boxM);
+		clipBox = multiplyMat4(toMat4(boxM), ctx->parentTransform);
+	}
+
+	const auto rect = computeItemCanvasRect(combinedDraw, static_cast<double>(rawW - cropX),
+						static_cast<double>(rawH - cropY), clipBox, ctx->canvasWidth,
+						ctx->canvasHeight);
+	if (!rect.has_value())
+		return true;
+
+	const char *nameRaw = obs_source_get_name(src);
+	const char *idRaw = obs_source_get_id(src);
+	if (!nameRaw || !*nameRaw)
+		return true;
+
+	SceneVideoItem entry;
+	entry.name = nameRaw;
+	entry.sourceId = idRaw ? idRaw : "";
+	entry.rect = *rect;
+	entry.zOrder = (*ctx->nextZ)++;
+	entry.chromaKeyed = sourceHasKeyingFilter(src);
+	ctx->out->push_back(std::move(entry));
+	return true;
+}
+
+} // namespace
+
+ResolvedSceneLayout readCurrentSceneLayout(const RoleOverrides &overrides)
+{
+	struct obs_video_info ovi = {};
+	if (!obs_get_video_info(&ovi) || ovi.base_width == 0 || ovi.base_height == 0)
+		return ResolvedSceneLayout{};
+
+	OBSSourceAutoRelease sceneSrc = obs_frontend_get_current_scene();
+	if (!sceneSrc)
+		return ResolvedSceneLayout{};
+
+	const char *sceneNameRaw = obs_source_get_name(sceneSrc);
+	const std::string sceneName = sceneNameRaw ? sceneNameRaw : "";
+	obs_scene_t *scene = obs_scene_from_source(sceneSrc);
+	if (!scene) {
+		ResolvedSceneLayout empty;
+		empty.scene = sceneName;
+		empty.canvasWidth = static_cast<int>(ovi.base_width);
+		empty.canvasHeight = static_cast<int>(ovi.base_height);
+		return empty;
+	}
+
+	int nextZ = 0;
+	std::unordered_set<const obs_source_t *> ancestors;
+	ancestors.insert(sceneSrc.Get());
+	std::vector<SceneVideoItem> items;
+
+	SceneWalkCtx ctx;
+	ctx.canvasWidth = static_cast<int>(ovi.base_width);
+	ctx.canvasHeight = static_cast<int>(ovi.base_height);
+	ctx.nextZ = &nextZ;
+	ctx.ancestors = &ancestors;
+	ctx.out = &items;
+	obs_scene_enum_items(scene, walkSceneItem, &ctx);
+
+	return resolveSceneLayout(sceneName, static_cast<int>(ovi.base_width), static_cast<int>(ovi.base_height), items,
+				  overrides);
+}
+
+RoleOverrides loadSceneRoleOverrides()
+{
+	char *path = obs_module_config_path(kSceneRolesFile);
+	if (!path)
+		return RoleOverrides{};
+	char *raw = os_quick_read_utf8_file(path);
+	bfree(path);
+	if (!raw)
+		return RoleOverrides{};
+	const RoleOverrides parsed = parseRoleOverrides(raw);
+	bfree(raw);
+	return parsed;
+}
+
+bool saveSceneRoleOverrides(const RoleOverrides &overrides)
+{
+	char *folder = obs_module_config_path("");
+	if (!folder)
+		return false;
+	os_mkdirs(folder);
+	bfree(folder);
+
+	char *path = obs_module_config_path(kSceneRolesFile);
+	if (!path)
+		return false;
+	const std::string json = serializeRoleOverrides(overrides);
+	const bool ok = os_quick_write_utf8_file_safe(path, json.c_str(), json.size(), false, "tmp", nullptr);
+	bfree(path);
+	return ok;
 }
 
 } // namespace stormclip

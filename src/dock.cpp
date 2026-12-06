@@ -41,6 +41,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <utility>
@@ -54,10 +55,29 @@ const char *const kDashboard = "https://stormclip.live/dashboard";
 const char *const kSelfTestSentinel = ".stormclip-selftest";
 constexpr int kPollLiveMs = 10000;
 constexpr int kPollIdleMs = 45000;
+constexpr int kLayoutDebounceMs = 400;
+constexpr int64_t kLayoutRetryMs = 60000;
+constexpr int64_t kLayoutHeartbeatMs = 3600000;
+
+int64_t monotonicMs()
+{
+	return std::chrono::duration_cast<std::chrono::milliseconds>(
+		       std::chrono::steady_clock::now().time_since_epoch())
+		.count();
+}
 
 QString tr_(const char *key)
 {
 	return QString::fromUtf8(obs_module_text(key));
+}
+
+bool matchesAccountIdentity(const std::string &targetRestreamKeyId, const std::string &targetKeyPrefix,
+			    const std::string &apiKey, const std::optional<RestreamView> &view)
+{
+	if (!targetRestreamKeyId.empty())
+		return view.has_value() && !view->locked && view->keyId == targetRestreamKeyId;
+	const std::string prefix = extractApiKeyPrefix(apiKey);
+	return !targetKeyPrefix.empty() && !prefix.empty() && prefix == targetKeyPrefix;
 }
 
 std::filesystem::path findStormClipProfileDir()
@@ -445,6 +465,38 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	cleanLayout->addWidget(cleanNote_);
 	body->addWidget(cleanCard);
 
+	// Card 5: Clip Layout (zero-KB OBS scene-graph layout telemetry)
+	QVBoxLayout *layoutCardBox = nullptr;
+	auto *layoutCard = makeCard(content, &layoutCardBox);
+
+	auto *layoutHeader = new QHBoxLayout();
+	layoutHeader->setSpacing(6);
+	layoutHeader->addWidget(makeSectionHeader(tr_("Dock.SectionClipLayout"), layoutCard));
+	layoutHeader->addStretch(1);
+	layoutBadge_ = new QLabel(tr_("Dock.LayoutBadgeFit"), layoutCard);
+	layoutBadge_->setObjectName(QStringLiteral("scBadge"));
+	layoutHeader->addWidget(layoutBadge_);
+	layoutCardBox->addLayout(layoutHeader);
+
+	layoutStatus_ = new SwapLabel(layoutCard);
+	layoutStatus_->setSecondary(true);
+	layoutSyncNote_ = new SwapLabel(layoutCard);
+	layoutSyncNote_->setSecondary(true);
+	layoutNote_ = new SwapLabel(layoutCard);
+	layoutNote_->setSecondary(true);
+
+	layoutSourcesBox_ = new QWidget(layoutCard);
+	layoutSourcesLayout_ = new QVBoxLayout(layoutSourcesBox_);
+	layoutSourcesLayout_->setContentsMargins(0, 2, 0, 0);
+	layoutSourcesLayout_->setSpacing(4);
+	layoutSourcesBox_->setVisible(false);
+
+	layoutCardBox->addWidget(layoutStatus_);
+	layoutCardBox->addWidget(layoutSyncNote_);
+	layoutCardBox->addWidget(layoutSourcesBox_);
+	layoutCardBox->addWidget(layoutNote_);
+	body->addWidget(layoutCard);
+
 	body->addStretch(1);
 	scroll->setWidget(content);
 	outer->addWidget(scroll, 1);
@@ -461,6 +513,11 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 
 	pollTimer_ = new QTimer(this);
 	connect(pollTimer_, &QTimer::timeout, this, &Dock::syncCloud);
+
+	layoutDebounceTimer_ = new QTimer(this);
+	layoutDebounceTimer_->setSingleShot(true);
+	layoutDebounceTimer_->setInterval(kLayoutDebounceMs);
+	connect(layoutDebounceTimer_, &QTimer::timeout, this, &Dock::refreshSceneLayoutNow);
 
 	connect(button_, &QPushButton::clicked, this, &Dock::apply);
 	connect(cleanToggleBtn_, &QPushButton::clicked, this, &Dock::toggleCleanAudio);
@@ -683,6 +740,16 @@ void Dock::applyStyle()
 #stormclipDock #scCleanTag[state="excluded"] {
 	color: #fbbf24;
 }
+#stormclipDock #scLayoutSourceName {
+	font-size: 12px;
+}
+#stormclipDock #scLayoutRole {
+	background-color: rgba(0, 0, 0, 0.22);
+	border: 1px solid rgba(128, 128, 128, 0.26);
+	border-radius: 5px;
+	font-size: 11px;
+	padding: 2px 6px;
+}
 )"));
 }
 
@@ -703,6 +770,8 @@ void Dock::prepareShutdown()
 	alive_->store(false);
 	if (pollTimer_)
 		pollTimer_->stop();
+	if (layoutDebounceTimer_)
+		layoutDebounceTimer_->stop();
 	if (selfTestTimer_)
 		selfTestTimer_->stop();
 	if (button_)
@@ -717,6 +786,8 @@ void Dock::prepareShutdown()
 		cleanToggleBtn_->setEnabled(false);
 	if (cleanSourcesBox_)
 		cleanSourcesBox_->setEnabled(false);
+	if (layoutSourcesBox_)
+		layoutSourcesBox_->setEnabled(false);
 }
 
 std::string Dock::apiBaseUrl() const
@@ -770,6 +841,7 @@ void Dock::refresh()
 		button_->setEnabled(false);
 		updateHeaderBadge();
 		updateCleanAudioUi();
+		updateSceneLayoutUi();
 		updateRestreamUi();
 		updateClipUi();
 		updatePollInterval();
@@ -797,6 +869,7 @@ void Dock::refresh()
 
 	updateHeaderBadge();
 	updateCleanAudioUi();
+	updateSceneLayoutUi();
 	updateRestreamUi();
 	updateClipUi();
 	updatePollInterval();
@@ -807,6 +880,352 @@ void Dock::refreshCleanAudio()
 	if (applying_ || shuttingDown_)
 		return;
 	updateCleanAudioUi();
+}
+
+void Dock::onSceneLayoutChanged()
+{
+	if (shuttingDown_ || !layoutDebounceTimer_)
+		return;
+	layoutDebounceTimer_->start();
+}
+
+void Dock::refreshSceneLayoutNow()
+{
+	if (shuttingDown_)
+		return;
+	updateSceneLayoutUi();
+	if (obs_frontend_streaming_active())
+		pushSceneLayout(true);
+}
+
+void Dock::onStreamingStateChanged(bool streaming)
+{
+	if (shuttingDown_)
+		return;
+	if (layoutDebounceTimer_)
+		layoutDebounceTimer_->stop();
+	updateSceneLayoutUi();
+	if (streaming) {
+		pushSceneLayout(true, true);
+	} else {
+		const bool hadLivePush = sentLiveThisStream_ || stopPushPending_;
+		sentLiveThisStream_ = false;
+		layoutSyncedLive_ = false;
+		lastLayoutPushFailed_ = false;
+		if (pendingLayoutPush_.has_value() && pendingLayoutPush_->streaming)
+			pendingLayoutPush_.reset();
+		const bool stopAlreadyInFlight = layoutPushInFlight_ && !layoutPushInFlightStreaming_ &&
+						 layoutPushInFlightGen_ == generation_;
+		if (hadLivePush && !stopAlreadyInFlight)
+			pushSceneLayout(false, true);
+		updateSceneLayoutSyncNote();
+	}
+}
+
+void Dock::updateSceneLayoutSyncNote()
+{
+	if (!layoutSyncNote_)
+		return;
+	const bool signedIn = !apiKey_.empty() && !authRejected_;
+	if (!signedIn) {
+		layoutSyncNote_->setText(tr_("Dock.LayoutSyncConnect"));
+		return;
+	}
+	const bool streaming = !shuttingDown_ && obs_frontend_streaming_active();
+	if (!streaming) {
+		layoutSyncNote_->setText(tr_(stopPushPending_ ? "Dock.LayoutSyncFailed" : "Dock.LayoutSyncReady"));
+	} else if (lastLayoutPushFailed_) {
+		layoutSyncNote_->setText(tr_("Dock.LayoutSyncFailed"));
+	} else if (layoutSyncedLive_) {
+		layoutSyncNote_->setText(tr_("Dock.LayoutSyncLive"));
+	} else {
+		layoutSyncNote_->setText(tr_("Dock.LayoutSyncReady"));
+	}
+}
+
+void Dock::updateSceneLayoutUi()
+{
+	if (!layoutBadge_ || !layoutStatus_ || !layoutSourcesBox_ || !layoutSourcesLayout_)
+		return;
+
+	currentLayout_ = readCurrentSceneLayout(roleOverrides_);
+
+	const char *badgeKey = "Dock.LayoutBadgeFit";
+	const char *badgeState = "";
+	if (currentLayout_.mode == "stacked") {
+		badgeKey = "Dock.LayoutBadgeStacked";
+		badgeState = "ready";
+	} else if (currentLayout_.mode == "crop") {
+		badgeKey = "Dock.LayoutBadgeCrop";
+		badgeState = "ready";
+	}
+	setBadgeState(layoutBadge_, tr_(badgeKey), badgeState);
+
+	if (currentLayout_.scene.empty()) {
+		layoutStatus_->setText(tr_("Dock.LayoutNoScene"));
+	} else {
+		const QString sceneName = QString::fromStdString(currentLayout_.scene);
+		QString camName;
+		QString screenName;
+		for (const ResolvedSourceInfo &s : currentLayout_.sources) {
+			if (camName.isEmpty() && s.effectiveRole == VideoSourceRole::Cam && !s.occluded)
+				camName = QString::fromStdString(s.name);
+			if (screenName.isEmpty() && s.effectiveRole == VideoSourceRole::Screen)
+				screenName = QString::fromStdString(s.name);
+		}
+		if (currentLayout_.mode == "stacked") {
+			if (!screenName.isEmpty())
+				layoutStatus_->setText(
+					tr_("Dock.LayoutSummaryStacked").arg(sceneName, camName, screenName));
+			else
+				layoutStatus_->setText(tr_("Dock.LayoutSummaryStackedCam").arg(sceneName, camName));
+		} else if (currentLayout_.mode == "crop") {
+			layoutStatus_->setText(tr_("Dock.LayoutSummaryCrop").arg(sceneName, camName));
+		} else {
+			layoutStatus_->setText(tr_("Dock.LayoutSummaryFit").arg(sceneName));
+		}
+	}
+
+	updateSceneLayoutSyncNote();
+
+	ScopeReset guard{updatingLayoutSources_};
+	updatingLayoutSources_ = true;
+	while (QLayoutItem *item = layoutSourcesLayout_->takeAt(0)) {
+		if (QWidget *w = item->widget()) {
+			w->hide();
+			w->setParent(nullptr);
+			w->deleteLater();
+		}
+		delete item;
+	}
+
+	if (currentLayout_.sources.empty()) {
+		auto *empty = new QLabel(tr_("Dock.LayoutNoSources"), layoutSourcesBox_);
+		empty->setObjectName(QStringLiteral("scHint"));
+		empty->setWordWrap(true);
+		layoutSourcesLayout_->addWidget(empty);
+	} else {
+		auto *hdr = new QLabel(tr_("Dock.LayoutSourcesLabel"), layoutSourcesBox_);
+		hdr->setObjectName(QStringLiteral("scHint"));
+		hdr->setWordWrap(true);
+		layoutSourcesLayout_->addWidget(hdr);
+
+		for (const ResolvedSourceInfo &src : currentLayout_.sources) {
+			auto *row = new QWidget(layoutSourcesBox_);
+			auto *rowLayout = new QHBoxLayout(row);
+			rowLayout->setContentsMargins(0, 0, 0, 0);
+			rowLayout->setSpacing(6);
+
+			auto *nameLabel = new QLabel(QString::fromStdString(src.name), row);
+			nameLabel->setObjectName(QStringLiteral("scLayoutSourceName"));
+			nameLabel->setToolTip(QString::fromStdString(src.sourceId));
+
+			const VideoSourceRole autoRole =
+				src.overrideRole == VideoSourceRole::Auto
+					? src.effectiveRole
+					: classifyVideoRole(src.sourceId, src.name, src.rect, VideoSourceRole::Auto);
+			const char *autoKey = "Dock.LayoutRoleAutoIgnore";
+			if (autoRole == VideoSourceRole::Cam)
+				autoKey = "Dock.LayoutRoleAutoCam";
+			else if (autoRole == VideoSourceRole::Screen)
+				autoKey = "Dock.LayoutRoleAutoScreen";
+
+			auto *roleCombo = new QComboBox(row);
+			roleCombo->setObjectName(QStringLiteral("scLayoutRole"));
+			roleCombo->addItem(tr_(autoKey), static_cast<int>(VideoSourceRole::Auto));
+			roleCombo->addItem(tr_("Dock.LayoutRoleCam"), static_cast<int>(VideoSourceRole::Cam));
+			roleCombo->addItem(tr_("Dock.LayoutRoleScreen"), static_cast<int>(VideoSourceRole::Screen));
+			roleCombo->addItem(tr_("Dock.LayoutRoleIgnore"), static_cast<int>(VideoSourceRole::Ignore));
+
+			int selectedIdx = 0;
+			for (int i = 0; i < roleCombo->count(); ++i) {
+				if (roleCombo->itemData(i).toInt() == static_cast<int>(src.overrideRole)) {
+					selectedIdx = i;
+					break;
+				}
+			}
+			roleCombo->setCurrentIndex(selectedIdx);
+
+			rowLayout->addWidget(nameLabel, 1);
+			rowLayout->addWidget(roleCombo);
+			layoutSourcesLayout_->addWidget(row);
+
+			const std::string nameCopy = src.name;
+			connect(roleCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+				[this, nameCopy, roleCombo](int idx) {
+					if (updatingLayoutSources_ || shuttingDown_ || idx < 0)
+						return;
+					const auto chosen =
+						static_cast<VideoSourceRole>(roleCombo->itemData(idx).toInt());
+					if (chosen == VideoSourceRole::Auto)
+						roleOverrides_.erase(nameCopy);
+					else
+						roleOverrides_[nameCopy] = chosen;
+					if (!isSelfTestArmed()) {
+						if (!saveSceneRoleOverrides(roleOverrides_))
+							layoutNote_->setText(tr_("Dock.LayoutRoleSaveFailed"));
+						else if (layoutNote_->text() == tr_("Dock.LayoutRoleSaveFailed"))
+							layoutNote_->setText(QString());
+					}
+					// Defer rebuilding rows until after QComboBox::currentIndexChanged unwinds.
+					QMetaObject::invokeMethod(this, "refreshSceneLayoutNow", Qt::QueuedConnection);
+				});
+		}
+	}
+	layoutSourcesBox_->setVisible(true);
+}
+
+void Dock::clearPendingStop()
+{
+	stopPushPending_ = false;
+	pendingStopRestreamKeyId_.clear();
+	pendingStopKeyPrefix_.clear();
+}
+
+void Dock::preservePendingStop()
+{
+	if (!sentLiveThisStream_ && !(pendingLayoutPush_.has_value() && !pendingLayoutPush_->streaming))
+		return;
+	const std::string keyPrefix = extractApiKeyPrefix(apiKey_);
+	const std::string keyId = !activeStreamRestreamKeyId_.empty() ? activeStreamRestreamKeyId_
+								      : pendingStopRestreamKeyId_;
+	if (keyId.empty() && keyPrefix.empty())
+		return;
+	stopPushPending_ = true;
+	pendingStopRestreamKeyId_ = keyId;
+	pendingStopKeyPrefix_ = keyPrefix;
+}
+
+void Dock::pushSceneLayout(bool streaming, bool force)
+{
+	if (shuttingDown_ || isSelfTestArmed() || apiKey_.empty() || authRejected_)
+		return;
+
+	// Serialize PUT /v1/live/layout requests so a quick stop->start never arrives out of order on the server.
+	if (layoutPushInFlight_) {
+		const bool keepForce = force || (pendingLayoutPush_.has_value() && pendingLayoutPush_->force);
+		pendingLayoutPush_ = PendingLayoutPush{streaming, keepForce};
+		return;
+	}
+
+	std::string keyId;
+	if (streaming) {
+		const CurrentService svc = readCurrentService();
+		keyId = svc.keyId;
+		activeStreamRestreamKeyId_ = keyId;
+		clearPendingStop();
+	} else {
+		keyId = !activeStreamRestreamKeyId_.empty() ? activeStreamRestreamKeyId_ : pendingStopRestreamKeyId_;
+		activeStreamRestreamKeyId_.clear();
+	}
+
+	const std::string sig = layoutSignature(currentLayout_, streaming, keyId);
+	if (!force && !lastLayoutPushFailed_ && sig == lastLayoutSignature_)
+		return;
+
+	const uint64_t gen = generation_;
+	const uint64_t seq = ++layoutSeq_;
+	const std::string sentKeyPrefix = extractApiKeyPrefix(apiKey_);
+	if (streaming)
+		sentLiveThisStream_ = true;
+	layoutPushInFlight_ = true;
+	layoutPushInFlightStreaming_ = streaming;
+	layoutPushInFlightGen_ = gen;
+	QPointer<Dock> self(this);
+	auto alive = alive_;
+
+	HttpRequest req;
+	req.method = "PUT";
+	req.url = apiBaseUrl() + "/v1/live/layout";
+	req.bearerToken = apiKey_;
+	req.body = buildLayoutBody(currentLayout_, streaming, keyId);
+
+	httpSend(std::move(req), [self, alive, gen, seq, sig, streaming, keyId, sentKeyPrefix](HttpResponse resp) {
+		if (!alive->load())
+			return;
+		QMetaObject::invokeMethod(
+			qApp,
+			[self, alive, gen, seq, sig, streaming, keyId, sentKeyPrefix, resp = std::move(resp)]() {
+				if (!self || !alive->load() || self->shuttingDown_ || self->layoutSeq_ != seq)
+					return;
+				// Clear in-flight state even across account resets so the next session's queued
+				// layout PUT runs strictly after this HTTP request completes.
+				self->layoutPushInFlight_ = false;
+				self->layoutPushInFlightStreaming_ = false;
+				self->layoutPushInFlightGen_ = 0;
+				if (self->generation_ == gen) {
+					if (resp.status == 401 || resp.status == 403) {
+						if (!streaming) {
+							self->stopPushPending_ = true;
+							self->pendingStopRestreamKeyId_ = keyId;
+							self->pendingStopKeyPrefix_ = sentKeyPrefix;
+						}
+						self->handleAuthRejected();
+						return;
+					}
+					if (resp.error.empty() && resp.status == 200) {
+						self->lastLayoutSignature_ = sig;
+						self->lastLayoutPushFailed_ = false;
+						self->clearPendingStop();
+						self->lastLayoutSentMs_ = monotonicMs();
+						self->layoutSyncedLive_ = streaming;
+					} else {
+						self->lastLayoutPushFailed_ = streaming;
+						if (!streaming) {
+							self->stopPushPending_ = true;
+							self->pendingStopRestreamKeyId_ = keyId;
+							self->pendingStopKeyPrefix_ = sentKeyPrefix;
+						}
+						self->lastLayoutSentMs_ = monotonicMs();
+						if (!resp.error.empty()) {
+							obs_log(LOG_WARNING, "scene layout sync error: %s",
+								redactSecrets(resp.error).c_str());
+						} else {
+							obs_log(LOG_WARNING, "scene layout sync HTTP %d", resp.status);
+						}
+					}
+					self->updateSceneLayoutSyncNote();
+				} else if (!streaming) {
+					if (resp.error.empty() && resp.status == 200) {
+						if (self->stopPushPending_ &&
+						    self->pendingStopRestreamKeyId_ == keyId &&
+						    self->pendingStopKeyPrefix_ == sentKeyPrefix) {
+							self->clearPendingStop();
+							if (self->pendingLayoutPush_.has_value() &&
+							    !self->pendingLayoutPush_->streaming)
+								self->pendingLayoutPush_.reset();
+							self->updateSceneLayoutSyncNote();
+						}
+					} else {
+						const bool signedOut = self->apiKey_.empty() || self->authRejected_;
+						const bool sameOfflineAccount =
+							!signedOut && !obs_frontend_streaming_active() &&
+							!self->sentLiveThisStream_ &&
+							matchesAccountIdentity(keyId, sentKeyPrefix, self->apiKey_,
+									       self->restreamView_);
+						if ((!keyId.empty() || !sentKeyPrefix.empty()) &&
+						    (signedOut || sameOfflineAccount)) {
+							self->stopPushPending_ = true;
+							self->pendingStopRestreamKeyId_ = keyId;
+							self->pendingStopKeyPrefix_ = sentKeyPrefix;
+							self->lastLayoutSentMs_ = monotonicMs();
+							self->updateSceneLayoutSyncNote();
+						}
+					}
+				}
+				if (self->pendingLayoutPush_.has_value()) {
+					const PendingLayoutPush next = *self->pendingLayoutPush_;
+					self->pendingLayoutPush_.reset();
+					if (next.streaming) {
+						if (!obs_frontend_streaming_active())
+							return;
+						self->currentLayout_ = readCurrentSceneLayout(self->roleOverrides_);
+					}
+					self->pushSceneLayout(next.streaming, next.force);
+				}
+			},
+			Qt::QueuedConnection);
+	});
 }
 
 void Dock::updateCleanAudioUi()
@@ -990,12 +1409,18 @@ void Dock::loadAccount()
 	// Keep isolated self-tests strictly offline and away from the developer's OS keychain unless overridden.
 	if (isSelfTestArmed() && qEnvironmentVariable("STORMCLIP_API_BASE").trimmed().isEmpty()) {
 		updateAccountUi();
+		updateSceneLayoutUi();
 		return;
 	}
+	roleOverrides_ = loadSceneRoleOverrides();
 	apiKey_ = loadApiKey();
 	updateAccountUi();
-	if (!apiKey_.empty())
+	updateSceneLayoutUi();
+	if (!apiKey_.empty()) {
 		syncCloud();
+		if (obs_frontend_streaming_active())
+			pushSceneLayout(true, true);
+	}
 }
 
 void Dock::updateAccountUi()
@@ -1248,8 +1673,27 @@ void Dock::connectAccount()
 					self->restreamView_ = std::move(*view);
 					self->accountNote_->setText(QString());
 					self->updateAccountUi();
+					self->updateSceneLayoutSyncNote();
 					self->updateHeaderBadge();
 					self->fetchLiveRecordings();
+					if (obs_frontend_streaming_active()) {
+						if (self->stopPushPending_ &&
+						    !matchesAccountIdentity(self->pendingStopRestreamKeyId_,
+									    self->pendingStopKeyPrefix_, key,
+									    self->restreamView_))
+							self->clearPendingStop();
+						self->pushSceneLayout(true, true);
+					} else if (self->stopPushPending_) {
+						// Never replay a previous account's pending stop onto a different account.
+						if (matchesAccountIdentity(self->pendingStopRestreamKeyId_,
+									   self->pendingStopKeyPrefix_, key,
+									   self->restreamView_)) {
+							self->pushSceneLayout(false, true);
+						} else {
+							self->clearPendingStop();
+							self->updateSceneLayoutSyncNote();
+						}
+					}
 					return;
 				}
 				if (resp.status == 404) {
@@ -1290,7 +1734,29 @@ void Dock::connectAccount()
 											pickActiveRecording(*recs);
 									self->accountNote_->setText(QString());
 									self->updateAccountUi();
+									self->updateSceneLayoutSyncNote();
 									self->updateHeaderBadge();
+									if (obs_frontend_streaming_active()) {
+										if (self->stopPushPending_ &&
+										    !matchesAccountIdentity(
+											    self->pendingStopRestreamKeyId_,
+											    self->pendingStopKeyPrefix_,
+											    key, self->restreamView_))
+											self->clearPendingStop();
+										self->pushSceneLayout(true, true);
+									} else if (self->stopPushPending_) {
+										// Non-restream account: only retry an unkeyed stop owned by this key.
+										if (matchesAccountIdentity(
+											    self->pendingStopRestreamKeyId_,
+											    self->pendingStopKeyPrefix_,
+											    key, self->restreamView_)) {
+											self->pushSceneLayout(false,
+													      true);
+										} else {
+											self->clearPendingStop();
+											self->updateSceneLayoutSyncNote();
+										}
+									}
 									return;
 								}
 								if (!liveResp.error.empty()) {
@@ -1330,11 +1796,19 @@ void Dock::connectAccount()
 
 void Dock::resetAccountSession(const QString &accountMessage)
 {
+	preservePendingStop();
 	++generation_;
 	++restreamSeq_;
 	++liveSeq_;
 	std::fill(apiKey_.begin(), apiKey_.end(), '\0');
 	apiKey_.clear();
+	lastLayoutSignature_.clear();
+	activeStreamRestreamKeyId_.clear();
+	pendingLayoutPush_.reset();
+	lastLayoutSentMs_ = 0;
+	sentLiveThisStream_ = false;
+	layoutSyncedLive_ = false;
+	lastLayoutPushFailed_ = false;
 	if (pendingRestreamLink_.has_value()) {
 		const bool saved = pendingRestreamLink_->persistedOnDisk ||
 				   writePendingStormClipServiceFile(pendingRestreamLink_->serverUrl,
@@ -1355,6 +1829,7 @@ void Dock::resetAccountSession(const QString &accountMessage)
 	accountNote_->setText(accountMessage);
 	clipNote_->setText(QString());
 	updateAccountUi();
+	updateSceneLayoutSyncNote();
 	updateHeaderBadge();
 }
 
@@ -1364,10 +1839,18 @@ void Dock::handleAuthRejected()
 		resetAccountSession(tr_("Dock.AuthFailed"));
 		return;
 	}
+	preservePendingStop();
 	++generation_;
 	++restreamSeq_;
 	++liveSeq_;
 	authRejected_ = true;
+	lastLayoutSignature_.clear();
+	activeStreamRestreamKeyId_.clear();
+	pendingLayoutPush_.reset();
+	lastLayoutSentMs_ = 0;
+	sentLiveThisStream_ = false;
+	layoutSyncedLive_ = false;
+	lastLayoutPushFailed_ = false;
 	restreamView_.reset();
 	activeRecording_.reset();
 	titleEdited_ = false;
@@ -1378,6 +1861,7 @@ void Dock::handleAuthRejected()
 	accountNote_->setText(tr_("Dock.DisconnectFailed"));
 	clipNote_->setText(QString());
 	updateAccountUi();
+	updateSceneLayoutSyncNote();
 	updateHeaderBadge();
 }
 
@@ -1444,6 +1928,21 @@ void Dock::syncCloud()
 	});
 
 	fetchLiveRecordings();
+
+	if (!isSelfTestArmed() && !layoutPushInFlight_) {
+		const int64_t nowMs = monotonicMs();
+		if (obs_frontend_streaming_active()) {
+			const bool retryDue = lastLayoutPushFailed_ && (nowMs - lastLayoutSentMs_) >= kLayoutRetryMs;
+			const bool heartbeatDue = layoutSyncedLive_ &&
+						  (nowMs - lastLayoutSentMs_) >= kLayoutHeartbeatMs;
+			if (!sentLiveThisStream_ || retryDue || heartbeatDue) {
+				updateSceneLayoutUi();
+				pushSceneLayout(true, retryDue || heartbeatDue);
+			}
+		} else if (stopPushPending_ && (nowMs - lastLayoutSentMs_) >= kLayoutRetryMs) {
+			pushSceneLayout(false, true);
+		}
+	}
 }
 
 void Dock::fetchLiveRecordings()

@@ -149,6 +149,9 @@ std::optional<LiveRecording> pickActiveRecording(const std::vector<LiveRecording
 /** Validate a StormClip API key format ("sck_<prefix>.<secret>", non-empty, no whitespace/control chars). */
 bool isPlausibleApiKey(const std::string &key);
 
+/** Extract the non-secret key id prefix ("sck_<id>") from a plausible API key, or empty if invalid. */
+std::string extractApiKeyPrefix(const std::string &key);
+
 /** Redact StormClip API keys (`sck_...`) and Restream secrets (`?pass=...`) before logging. */
 std::string redactSecrets(const std::string &text);
 

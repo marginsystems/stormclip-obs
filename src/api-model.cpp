@@ -1041,6 +1041,14 @@ bool isPlausibleApiKey(const std::string &key)
 	return true;
 }
 
+std::string extractApiKeyPrefix(const std::string &key)
+{
+	if (!isPlausibleApiKey(key))
+		return {};
+	const size_t dot = key.find('.', 4);
+	return dot == std::string::npos ? std::string() : key.substr(0, dot);
+}
+
 std::string redactSecrets(const std::string &text)
 {
 	std::string out = text;

@@ -20,3 +20,7 @@ add_test(NAME api-model COMMAND api-model-test)
 add_executable(clean-audio-test clean-audio-test.cpp ../src/clean-audio.cpp)
 target_include_directories(clean-audio-test PRIVATE ../src)
 add_test(NAME clean-audio COMMAND clean-audio-test)
+
+add_executable(scene-layout-test scene-layout-test.cpp ../src/scene-layout.cpp)
+target_include_directories(scene-layout-test PRIVATE ../src)
+add_test(NAME scene-layout COMMAND scene-layout-test)

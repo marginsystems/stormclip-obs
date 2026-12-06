@@ -29,6 +29,9 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QMainWindow>
 #include <QPointer>
 
+#include <unordered_set>
+#include <vector>
+
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
@@ -42,6 +45,9 @@ QPointer<stormclip::Dock> dock;
 bool callbackRegistered = false;
 bool saveCallbackRegistered = false;
 bool sourceSignalsConnected = false;
+std::vector<obs_weak_source_t *> watchedScenes;
+std::vector<obs_weak_source_t *> watchedVideoSources;
+std::vector<obs_weak_source_t *> watchedFilters;
 bool frontendExited = false;
 obs_hotkey_id clipHotkeyId = OBS_INVALID_HOTKEY_ID;
 
@@ -84,9 +90,154 @@ void onSourceSignal(void *, calldata_t *cd)
 	if (frontendExited || !dock || !cd)
 		return;
 	auto *src = static_cast<obs_source_t *>(calldata_ptr(cd, "source"));
-	if (!src || (obs_source_get_output_flags(src) & OBS_SOURCE_AUDIO) == 0)
+	if (!src)
 		return;
-	QMetaObject::invokeMethod(dock, "refreshCleanAudio", Qt::QueuedConnection);
+	const uint32_t flags = obs_source_get_output_flags(src);
+	if ((flags & OBS_SOURCE_AUDIO) != 0)
+		QMetaObject::invokeMethod(dock, "refreshCleanAudio", Qt::QueuedConnection);
+	if ((flags & OBS_SOURCE_VIDEO) != 0)
+		QMetaObject::invokeMethod(dock, "onSceneLayoutChanged", Qt::QueuedConnection);
+}
+
+void reattachSceneSignals();
+
+void onSceneItemSignal(void *, calldata_t *)
+{
+	if (frontendExited || !dock)
+		return;
+	QMetaObject::invokeMethod(dock, "onSceneLayoutChanged", Qt::QueuedConnection);
+}
+
+void onSceneTopologySignal(void *, calldata_t *)
+{
+	if (frontendExited || !dock)
+		return;
+	QMetaObject::invokeMethod(
+		dock,
+		[]() {
+			if (!frontendExited)
+				reattachSceneSignals();
+		},
+		Qt::QueuedConnection);
+	QMetaObject::invokeMethod(dock, "onSceneLayoutChanged", Qt::QueuedConnection);
+}
+
+void detachSceneSignals()
+{
+	for (obs_weak_source_t *weak : watchedScenes) {
+		if (!weak)
+			continue;
+		OBSSourceAutoRelease prev = obs_weak_source_get_source(weak);
+		if (prev) {
+			if (signal_handler_t *sh = obs_source_get_signal_handler(prev)) {
+				signal_handler_disconnect(sh, "item_add", onSceneTopologySignal, nullptr);
+				signal_handler_disconnect(sh, "item_remove", onSceneTopologySignal, nullptr);
+				signal_handler_disconnect(sh, "reorder", onSceneItemSignal, nullptr);
+				signal_handler_disconnect(sh, "item_visible", onSceneItemSignal, nullptr);
+				signal_handler_disconnect(sh, "item_transform", onSceneItemSignal, nullptr);
+			}
+		}
+		obs_weak_source_release(weak);
+	}
+	watchedScenes.clear();
+
+	for (obs_weak_source_t *weak : watchedVideoSources) {
+		if (!weak)
+			continue;
+		OBSSourceAutoRelease prev = obs_weak_source_get_source(weak);
+		if (prev) {
+			if (signal_handler_t *sh = obs_source_get_signal_handler(prev)) {
+				signal_handler_disconnect(sh, "filter_add", onSceneTopologySignal, nullptr);
+				signal_handler_disconnect(sh, "filter_remove", onSceneTopologySignal, nullptr);
+			}
+		}
+		obs_weak_source_release(weak);
+	}
+	watchedVideoSources.clear();
+
+	for (obs_weak_source_t *weak : watchedFilters) {
+		if (!weak)
+			continue;
+		OBSSourceAutoRelease prev = obs_weak_source_get_source(weak);
+		if (prev) {
+			if (signal_handler_t *sh = obs_source_get_signal_handler(prev))
+				signal_handler_disconnect(sh, "enable", onSceneItemSignal, nullptr);
+		}
+		obs_weak_source_release(weak);
+	}
+	watchedFilters.clear();
+}
+
+void watchVideoSourceFilters(obs_source_t *src, std::unordered_set<const obs_source_t *> &seen)
+{
+	if (!src || !seen.insert(src).second)
+		return;
+	if (signal_handler_t *sh = obs_source_get_signal_handler(src)) {
+		signal_handler_connect(sh, "filter_add", onSceneTopologySignal, nullptr);
+		signal_handler_connect(sh, "filter_remove", onSceneTopologySignal, nullptr);
+		watchedVideoSources.push_back(obs_source_get_weak_source(src));
+	}
+	obs_source_enum_filters(
+		src,
+		[](obs_source_t *, obs_source_t *filter, void *param) {
+			auto *seenSet = static_cast<std::unordered_set<const obs_source_t *> *>(param);
+			if (!filter || !seenSet->insert(filter).second)
+				return;
+			if (signal_handler_t *fsh = obs_source_get_signal_handler(filter)) {
+				signal_handler_connect(fsh, "enable", onSceneItemSignal, nullptr);
+				watchedFilters.push_back(obs_source_get_weak_source(filter));
+			}
+		},
+		&seen);
+}
+
+void watchSceneRecursive(obs_source_t *sceneSrc, int depth, std::unordered_set<const obs_source_t *> &seen)
+{
+	if (!sceneSrc || depth > 8 || !seen.insert(sceneSrc).second)
+		return;
+	if (signal_handler_t *sh = obs_source_get_signal_handler(sceneSrc)) {
+		signal_handler_connect(sh, "item_add", onSceneTopologySignal, nullptr);
+		signal_handler_connect(sh, "item_remove", onSceneTopologySignal, nullptr);
+		signal_handler_connect(sh, "reorder", onSceneItemSignal, nullptr);
+		signal_handler_connect(sh, "item_visible", onSceneItemSignal, nullptr);
+		signal_handler_connect(sh, "item_transform", onSceneItemSignal, nullptr);
+		watchedScenes.push_back(obs_source_get_weak_source(sceneSrc));
+	}
+	obs_scene_t *scene = obs_group_or_scene_from_source(sceneSrc);
+	if (!scene)
+		return;
+
+	struct ChildCtx {
+		int depth;
+		std::unordered_set<const obs_source_t *> *seen;
+	};
+	ChildCtx ctx{depth + 1, &seen};
+	auto visit = [](obs_scene_t *, obs_sceneitem_t *item, void *param) -> bool {
+		auto *c = static_cast<ChildCtx *>(param);
+		if (!item || !c)
+			return true;
+		obs_source_t *childSrc = obs_sceneitem_get_source(item);
+		if (!childSrc)
+			return true;
+		if (obs_sceneitem_is_group(item) || obs_source_get_type(childSrc) == OBS_SOURCE_TYPE_SCENE)
+			watchSceneRecursive(childSrc, c->depth, *c->seen);
+		else if ((obs_source_get_output_flags(childSrc) & OBS_SOURCE_VIDEO) != 0)
+			watchVideoSourceFilters(childSrc, *c->seen);
+		return true;
+	};
+	obs_scene_enum_items(scene, visit, &ctx);
+}
+
+void reattachSceneSignals()
+{
+	detachSceneSignals();
+	if (frontendExited)
+		return;
+	OBSSourceAutoRelease cur = obs_frontend_get_current_scene();
+	if (!cur)
+		return;
+	std::unordered_set<const obs_source_t *> seen;
+	watchSceneRecursive(cur, 0, seen);
 }
 
 void disconnectSourceSignals()
@@ -122,6 +273,7 @@ void onFrontendEvent(enum obs_frontend_event event, void *)
 		if (dock)
 			dock->prepareShutdown();
 		stormclip::httpShutdown();
+		detachSceneSignals();
 		disconnectSourceSignals();
 		if (saveCallbackRegistered) {
 			obs_frontend_remove_save_callback(onSave, nullptr);
@@ -136,10 +288,16 @@ void onFrontendEvent(enum obs_frontend_event event, void *)
 			callbackRegistered = false;
 		}
 		break;
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP:
+		detachSceneSignals();
+		break;
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED:
 	case OBS_FRONTEND_EVENT_SCENE_CHANGED:
-		if (dock)
+		reattachSceneSignals();
+		if (dock) {
 			QMetaObject::invokeMethod(dock, "refreshCleanAudio", Qt::QueuedConnection);
+			QMetaObject::invokeMethod(dock, "refreshSceneLayoutNow", Qt::QueuedConnection);
+		}
 		break;
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
 	case OBS_FRONTEND_EVENT_PROFILE_CHANGED:
@@ -161,10 +319,15 @@ void onFrontendEvent(enum obs_frontend_event event, void *)
 		if (dock)
 			QMetaObject::invokeMethod(dock, "refresh", Qt::QueuedConnection);
 		if (event == OBS_FRONTEND_EVENT_STREAMING_STARTED || event == OBS_FRONTEND_EVENT_STREAMING_STOPPED) {
-			if (dock)
+			if (dock) {
+				const bool liveNow = event == OBS_FRONTEND_EVENT_STREAMING_STARTED;
+				QMetaObject::invokeMethod(dock, "onStreamingStateChanged", Qt::QueuedConnection,
+							  Q_ARG(bool, liveNow));
 				QMetaObject::invokeMethod(dock, "syncCloud", Qt::QueuedConnection);
+			}
 		}
 		if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING && dock) {
+			reattachSceneSignals();
 			const bool selfTest = stormclip::isSelfTestArmed();
 			showOnce(selfTest);
 			QMetaObject::invokeMethod(dock, "loadAccount", Qt::QueuedConnection);
@@ -231,6 +394,7 @@ void obs_module_unload(void)
 		if (dock)
 			dock->prepareShutdown();
 		stormclip::httpShutdown();
+		detachSceneSignals();
 		disconnectSourceSignals();
 		if (saveCallbackRegistered) {
 			obs_frontend_remove_save_callback(onSave, nullptr);

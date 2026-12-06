@@ -22,6 +22,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #pragma once
 
 #include "api-model.hpp"
+#include "scene-layout.hpp"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -64,6 +65,12 @@ public slots:
 	void refresh();
 	/** Refresh only the Clean Clip Audio card and audio source exclusion list. */
 	void refreshCleanAudio();
+	/** Schedule a debounced refresh + live telemetry check for the active OBS Program scene layout. */
+	void onSceneLayoutChanged();
+	/** Immediately refresh the Clip Layout card and push telemetry if streaming. */
+	void refreshSceneLayoutNow();
+	/** Push immediate start/stop layout telemetry when OBS streaming starts or stops. */
+	void onStreamingStateChanged(bool streaming);
 	/** Load saved account credentials (skipped in offline self-test mode) and poll StormClip. */
 	void loadAccount();
 	/** Refresh StormClip Restream and live recording state from the API. */
@@ -89,6 +96,11 @@ private:
 	void applyStyle();
 	void updateHeaderBadge();
 	void updateCleanAudioUi();
+	void updateSceneLayoutUi();
+	void updateSceneLayoutSyncNote();
+	void clearPendingStop();
+	void preservePendingStop();
+	void pushSceneLayout(bool streaming, bool force = false);
 	void updateAccountUi();
 	void updateRestreamUi();
 	void updateClipUi();
@@ -104,6 +116,7 @@ private:
 	uint64_t generation_ = 0;
 	uint64_t restreamSeq_ = 0;
 	uint64_t liveSeq_ = 0;
+	uint64_t layoutSeq_ = 0;
 
 	// Header
 	QLabel *headerBadge_ = nullptr;
@@ -154,6 +167,35 @@ private:
 	bool cleanAudioEnabled_ = false;
 	bool cleanPendingRestart_ = false;
 	bool updatingCleanSources_ = false;
+
+	// Clip Layout card (zero-KB OBS scene-graph telemetry)
+	QLabel *layoutBadge_ = nullptr;
+	SwapLabel *layoutStatus_ = nullptr;
+	SwapLabel *layoutSyncNote_ = nullptr;
+	SwapLabel *layoutNote_ = nullptr;
+	QWidget *layoutSourcesBox_ = nullptr;
+	QVBoxLayout *layoutSourcesLayout_ = nullptr;
+	QPointer<QTimer> layoutDebounceTimer_;
+	RoleOverrides roleOverrides_;
+	ResolvedSceneLayout currentLayout_;
+	std::string lastLayoutSignature_;
+	std::string activeStreamRestreamKeyId_;
+	std::string pendingStopRestreamKeyId_;
+	std::string pendingStopKeyPrefix_;
+	struct PendingLayoutPush {
+		bool streaming = false;
+		bool force = false;
+	};
+	std::optional<PendingLayoutPush> pendingLayoutPush_;
+	int64_t lastLayoutSentMs_ = 0;
+	bool sentLiveThisStream_ = false;
+	bool layoutPushInFlight_ = false;
+	bool layoutPushInFlightStreaming_ = false;
+	uint64_t layoutPushInFlightGen_ = 0;
+	bool layoutSyncedLive_ = false;
+	bool lastLayoutPushFailed_ = false;
+	bool stopPushPending_ = false;
+	bool updatingLayoutSources_ = false;
 
 	QPointer<QTimer> pollTimer_;
 	QPointer<QTimer> selfTestTimer_;
