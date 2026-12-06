@@ -22,6 +22,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #pragma once
 
 #include "clean-audio.hpp"
+#include "clean-video.hpp"
 #include "preset.hpp"
 #include "scene-layout.hpp"
 
@@ -153,5 +154,24 @@ RoleOverrides loadSceneRoleOverrides();
 
 /** Persist per-source video role overrides to `scene-roles.json` in OBS module config. */
 bool saveSceneRoleOverrides(const RoleOverrides &overrides);
+
+/** Active stream preset: 4800 kbps main when Clean Facecam Layer is enabled, 6000 kbps otherwise. */
+Preset activePreset();
+
+/** Load persisted Clean Facecam Layer toggle (`clean-video.json`). */
+bool loadCleanVideoEnabled();
+
+/** Persist Clean Facecam Layer toggle (`clean-video.json`). */
+bool saveCleanVideoEnabled(bool enabled);
+
+/**
+ * Enable or disable the Clean Facecam Layer (720p Track 1 @ 1200 kbps) and adjust the StormClip
+ * profile's main Track 0 bitrate between 4800 and 6000 kbps so total upload stays at 6000 kbps.
+ * Never modifies any profile other than StormClip.
+ */
+Applied setCleanVideoEnabled(bool enable);
+
+/** Find a fallback facecam video source across the scene collection when the active scene has none. */
+std::string findFallbackFacecamSourceName(const RoleOverrides &overrides);
 
 } // namespace stormclip

@@ -315,7 +315,7 @@ Applied backOut(Applied result)
 
 Current readCurrent()
 {
-	const Preset preset;
+	const Preset preset = activePreset();
 	Current current;
 	current.profile = currentProfile();
 	current.encoder = pickEncoder(h264Encoders());
@@ -347,7 +347,7 @@ Current readCurrent()
 
 Applied applyPreset()
 {
-	const Preset preset;
+	const Preset preset = activePreset();
 	Applied result;
 	if (busy()) {
 		result.outcome = Outcome::Busy;
@@ -692,6 +692,7 @@ namespace {
 
 constexpr int kMaxSceneDepth = 8;
 const char *const kSceneRolesFile = "scene-roles.json";
+const char *const kCleanVideoFile = "clean-video.json";
 
 Mat4 toMat4(const struct matrix4 &m)
 {
@@ -898,6 +899,118 @@ bool saveSceneRoleOverrides(const RoleOverrides &overrides)
 	const bool ok = os_quick_write_utf8_file_safe(path, json.c_str(), json.size(), false, "tmp", nullptr);
 	bfree(path);
 	return ok;
+}
+
+bool loadCleanVideoEnabled()
+{
+	char *path = obs_module_config_path(kCleanVideoFile);
+	if (!path)
+		return false;
+	char *raw = os_quick_read_utf8_file(path);
+	bfree(path);
+	if (!raw)
+		return false;
+	const bool enabled = parseCleanVideoConfig(raw);
+	bfree(raw);
+	return enabled;
+}
+
+bool saveCleanVideoEnabled(bool enabled)
+{
+	char *folder = obs_module_config_path("");
+	if (!folder)
+		return false;
+	os_mkdirs(folder);
+	bfree(folder);
+
+	char *path = obs_module_config_path(kCleanVideoFile);
+	if (!path)
+		return false;
+	const std::string json = serializeCleanVideoConfig(enabled);
+	const bool ok = os_quick_write_utf8_file_safe(path, json.c_str(), json.size(), false, "tmp", nullptr);
+	bfree(path);
+	return ok;
+}
+
+Preset activePreset()
+{
+	Preset preset;
+	preset.videoKbps = cleanVideoBitratePlan(loadCleanVideoEnabled()).mainKbps;
+	return preset;
+}
+
+Applied setCleanVideoEnabled(bool enable)
+{
+	Applied result;
+	if (busy()) {
+		result.outcome = Outcome::Busy;
+		return result;
+	}
+	const bool previous = loadCleanVideoEnabled();
+	if (!saveCleanVideoEnabled(enable)) {
+		result.outcome = Outcome::Failed;
+		return result;
+	}
+	result = applyPreset();
+	switch (result.outcome) {
+	case Outcome::Applied:
+	case Outcome::AppliedAfterRestart:
+		break;
+	case Outcome::Busy:
+	case Outcome::NoEncoder:
+	case Outcome::Failed:
+	case Outcome::FailedInPlace:
+		// Always roll back on non-applied outcomes (including FailedInPlace) so retrying repeats `enable`.
+		saveCleanVideoEnabled(previous);
+		break;
+	}
+	return result;
+}
+
+std::string findFallbackFacecamSourceName(const RoleOverrides &overrides)
+{
+	struct SearchCtx {
+		const RoleOverrides *overrides = nullptr;
+		std::string explicitCam;
+		std::string autoCam;
+	} ctx;
+	ctx.overrides = &overrides;
+
+	obs_enum_sources(
+		[](void *param, obs_source_t *src) -> bool {
+			auto *c = static_cast<SearchCtx *>(param);
+			if (!src || obs_source_removed(src))
+				return true;
+			if (obs_source_get_type(src) == OBS_SOURCE_TYPE_SCENE || obs_source_is_group(src))
+				return true;
+			if ((obs_source_get_output_flags(src) & OBS_SOURCE_VIDEO) == 0)
+				return true;
+			const char *nameRaw = obs_source_get_name(src);
+			const char *idRaw = obs_source_get_id(src);
+			if (!nameRaw || !*nameRaw)
+				return true;
+			const std::string name = nameRaw;
+			const std::string id = idRaw ? idRaw : "";
+			VideoSourceRole overrideRole = VideoSourceRole::Auto;
+			const auto it = c->overrides->find(name);
+			if (it != c->overrides->end())
+				overrideRole = it->second;
+			if (overrideRole == VideoSourceRole::Cam) {
+				if (c->explicitCam.empty())
+					c->explicitCam = name;
+				return true;
+			}
+			if (overrideRole == VideoSourceRole::Auto && c->autoCam.empty()) {
+				const RectF sampleCorner{0.7, 0.65, 0.25, 0.3};
+				if (classifyVideoRole(id, name, sampleCorner, VideoSourceRole::Auto) ==
+				    VideoSourceRole::Cam)
+					c->autoCam = name;
+			}
+			return true;
+		},
+		&ctx);
+
+	return !ctx.explicitCam.empty() ? ctx.explicitCam : ctx.autoCam;
 }
 
 } // namespace stormclip

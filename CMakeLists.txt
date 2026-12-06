@@ -57,6 +57,10 @@ target_sources(
     src/api-model.hpp
     src/clean-audio.cpp
     src/clean-audio.hpp
+    src/clean-video-track.cpp
+    src/clean-video-track.hpp
+    src/clean-video.cpp
+    src/clean-video.hpp
     src/dock.cpp
     src/dock.hpp
     src/http.hpp

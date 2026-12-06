@@ -495,6 +495,20 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	layoutCardBox->addWidget(layoutSyncNote_);
 	layoutCardBox->addWidget(layoutSourcesBox_);
 	layoutCardBox->addWidget(layoutNote_);
+
+	auto *cleanVideoDivider = new QFrame(layoutCard);
+	cleanVideoDivider->setFrameShape(QFrame::HLine);
+	cleanVideoDivider->setObjectName(QStringLiteral("scDivider"));
+	cleanVideoStatus_ = new SwapLabel(layoutCard);
+	cleanVideoStatus_->setSecondary(true);
+	cleanVideoToggleBtn_ = new QPushButton(tr_("Dock.CleanVideoEnable"), layoutCard);
+	cleanVideoToggleBtn_->setObjectName(QStringLiteral("scSecondaryBtn"));
+	cleanVideoNote_ = new SwapLabel(layoutCard);
+	cleanVideoNote_->setSecondary(true);
+	layoutCardBox->addWidget(cleanVideoDivider);
+	layoutCardBox->addWidget(cleanVideoStatus_);
+	layoutCardBox->addWidget(cleanVideoToggleBtn_);
+	layoutCardBox->addWidget(cleanVideoNote_);
 	body->addWidget(layoutCard);
 
 	body->addStretch(1);
@@ -521,6 +535,7 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 
 	connect(button_, &QPushButton::clicked, this, &Dock::apply);
 	connect(cleanToggleBtn_, &QPushButton::clicked, this, &Dock::toggleCleanAudio);
+	connect(cleanVideoToggleBtn_, &QPushButton::clicked, this, &Dock::toggleCleanVideo);
 	connect(refreshBtn_, &QPushButton::clicked, this, &Dock::syncCloud);
 	connect(connectBtn_, &QPushButton::clicked, this, &Dock::connectAccount);
 	connect(apiKeyInput_, &QLineEdit::returnPressed, this, &Dock::connectAccount);
@@ -750,6 +765,12 @@ void Dock::applyStyle()
 	font-size: 11px;
 	padding: 2px 6px;
 }
+#stormclipDock #scDivider {
+	background-color: rgba(128, 128, 128, 0.22);
+	max-height: 1px;
+	border: none;
+	margin: 4px 0;
+}
 )"));
 }
 
@@ -767,6 +788,7 @@ void Dock::prepareShutdown()
 		}
 	}
 	shuttingDown_ = true;
+	cleanVideoTrack_.detach();
 	alive_->store(false);
 	if (pollTimer_)
 		pollTimer_->stop();
@@ -784,6 +806,8 @@ void Dock::prepareShutdown()
 		clipBtn_->setEnabled(false);
 	if (cleanToggleBtn_)
 		cleanToggleBtn_->setEnabled(false);
+	if (cleanVideoToggleBtn_)
+		cleanVideoToggleBtn_->setEnabled(false);
 	if (cleanSourcesBox_)
 		cleanSourcesBox_->setEnabled(false);
 	if (layoutSourcesBox_)
@@ -823,13 +847,17 @@ void Dock::refresh()
 			accountNote_->setText(tr_("Dock.RestreamFailed"));
 		}
 	}
-	const Preset preset;
+	if (cleanVideoTrack_.attached() && !obs_frontend_streaming_active() && !cleanVideoTrack_.outputActive())
+		cleanVideoTrack_.detach();
+	const Preset preset = activePreset();
 	const Current current = readCurrent();
 	if (!lastProfile_.empty() && current.profile != lastProfile_) {
 		pendingRestart_ = false;
 		cleanPendingRestart_ = false;
+		cleanVideoPendingRestart_ = false;
 		note_->setText(QString());
 		cleanNote_->setText(QString());
+		cleanVideoNote_->setText(QString());
 	}
 	lastProfile_ = current.profile;
 
@@ -842,6 +870,7 @@ void Dock::refresh()
 		updateHeaderBadge();
 		updateCleanAudioUi();
 		updateSceneLayoutUi();
+		updateCleanVideoUi();
 		updateRestreamUi();
 		updateClipUi();
 		updatePollInterval();
@@ -870,6 +899,7 @@ void Dock::refresh()
 	updateHeaderBadge();
 	updateCleanAudioUi();
 	updateSceneLayoutUi();
+	updateCleanVideoUi();
 	updateRestreamUi();
 	updateClipUi();
 	updatePollInterval();
@@ -894,8 +924,145 @@ void Dock::refreshSceneLayoutNow()
 	if (shuttingDown_)
 		return;
 	updateSceneLayoutUi();
+	syncCleanVideoSource();
+	updateCleanVideoUi();
 	if (obs_frontend_streaming_active())
 		pushSceneLayout(true);
+}
+
+void Dock::onStreamingStarting()
+{
+	if (shuttingDown_ || isSelfTestArmed())
+		return;
+	cleanVideoEnabled_ = loadCleanVideoEnabled();
+	currentLayout_ = readCurrentSceneLayout(roleOverrides_);
+	const Current current = readCurrent();
+	const CurrentService svc = readCurrentService();
+	std::string camSource = pickCleanFacecamSourceName(currentLayout_);
+	if (camSource.empty())
+		camSource = findFallbackFacecamSourceName(roleOverrides_);
+	if (shouldAttachCleanFacecamTrack(cleanVideoEnabled_, current.profile == kProfileName, svc.keyId, camSource)) {
+		OBSOutputAutoRelease out = obs_frontend_get_streaming_output();
+		cleanVideoTrack_.attachToStreamingOutput(out, camSource, current.encoder);
+	} else {
+		cleanVideoTrack_.detach();
+	}
+}
+
+void Dock::detachCleanVideoTrack()
+{
+	cleanVideoTrack_.detach();
+}
+
+void Dock::syncCleanVideoSource()
+{
+	if (shuttingDown_ || !cleanVideoTrack_.attached())
+		return;
+	const ResolvedSceneLayout layout = readCurrentSceneLayout(roleOverrides_);
+	const std::string cam = pickCleanFacecamSourceName(layout);
+	if (!cam.empty())
+		cleanVideoTrack_.updateSource(cam);
+}
+
+void Dock::updateCleanVideoUi()
+{
+	if (!cleanVideoStatus_ || !cleanVideoToggleBtn_)
+		return;
+	const Current current = readCurrent();
+	const CurrentService svc = readCurrentService();
+	cleanVideoEnabled_ = loadCleanVideoEnabled();
+	const CleanVideoBitratePlan plan = cleanVideoBitratePlan(cleanVideoEnabled_);
+
+	cleanVideoToggleBtn_->setText(tr_(cleanVideoEnabled_ ? "Dock.CleanVideoDisable" : "Dock.CleanVideoEnable"));
+	cleanVideoToggleBtn_->setEnabled(!current.busy && !applying_ && !current.encoder.id.empty());
+
+	if (!cleanVideoEnabled_) {
+		cleanVideoStatus_->setText(tr_("Dock.CleanVideoOffHint")
+						   .arg(kCleanFacecamHeight)
+						   .arg(kCleanVideoMainKbps)
+						   .arg(kCleanFacecamKbps)
+						   .arg(kTotalVideoBudgetKbps));
+		return;
+	}
+
+	if (cleanVideoTrack_.attached() && obs_frontend_streaming_active()) {
+		cleanVideoStatus_->setText(tr_("Dock.CleanVideoLive")
+						   .arg(QString::fromStdString(cleanVideoTrack_.activeSourceName()))
+						   .arg(kCleanFacecamHeight)
+						   .arg(plan.facecamKbps));
+		return;
+	}
+
+	if (current.profile != kProfileName) {
+		cleanVideoStatus_->setText(tr_("Dock.CleanVideoProfileHint"));
+		return;
+	}
+
+	if (svc.keyId.empty()) {
+		cleanVideoStatus_->setText(tr_("Dock.CleanVideoRestreamHint"));
+		return;
+	}
+
+	std::string camSource = pickCleanFacecamSourceName(currentLayout_);
+	if (camSource.empty())
+		camSource = findFallbackFacecamSourceName(roleOverrides_);
+	if (camSource.empty()) {
+		cleanVideoStatus_->setText(tr_("Dock.CleanVideoNoCamHint"));
+		return;
+	}
+
+	cleanVideoStatus_->setText(tr_("Dock.CleanVideoReady")
+					   .arg(plan.mainKbps)
+					   .arg(plan.facecamKbps)
+					   .arg(kTotalVideoBudgetKbps)
+					   .arg(QString::fromStdString(camSource)));
+}
+
+void Dock::toggleCleanVideo()
+{
+	if (applying_ || shuttingDown_)
+		return;
+	applying_ = true;
+	cleanVideoToggleBtn_->setEnabled(false);
+	const bool wantEnable = !cleanVideoEnabled_;
+	Applied res;
+	{
+		ScopeReset reset{applying_};
+		res = setCleanVideoEnabled(wantEnable);
+	}
+	if (shuttingDown_)
+		return;
+
+	cleanVideoPendingRestart_ = res.outcome == Outcome::AppliedAfterRestart ||
+				    res.outcome == Outcome::FailedInPlace;
+	switch (res.outcome) {
+	case Outcome::Applied:
+		if (!wantEnable)
+			cleanVideoNote_->setText(tr_("Dock.CleanVideoDisabled"));
+		else if (res.previousProfile.empty())
+			cleanVideoNote_->setText(tr_("Dock.CleanVideoEnabled"));
+		else
+			cleanVideoNote_->setText(
+				tr_("Dock.CleanVideoEnabledKept").arg(QString::fromStdString(res.previousProfile)));
+		break;
+	case Outcome::AppliedAfterRestart:
+		cleanVideoNote_->setText(tr_("Dock.Restart"));
+		break;
+	case Outcome::Busy:
+		cleanVideoNote_->setText(tr_("Dock.Busy"));
+		break;
+	case Outcome::NoEncoder:
+		cleanVideoNote_->setText(tr_("Dock.NoEncoder"));
+		break;
+	case Outcome::Failed:
+		cleanVideoNote_->setText(tr_("Dock.Failed"));
+		break;
+	case Outcome::FailedInPlace:
+		cleanVideoNote_->setText(tr_("Dock.FailedInPlace"));
+		break;
+	}
+	lastProfile_ = readCurrent().profile;
+	refresh();
 }
 
 void Dock::onStreamingStateChanged(bool streaming)

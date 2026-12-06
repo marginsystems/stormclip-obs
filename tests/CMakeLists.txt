@@ -24,3 +24,7 @@ add_test(NAME clean-audio COMMAND clean-audio-test)
 add_executable(scene-layout-test scene-layout-test.cpp ../src/scene-layout.cpp)
 target_include_directories(scene-layout-test PRIVATE ../src)
 add_test(NAME scene-layout COMMAND scene-layout-test)
+
+add_executable(clean-video-test clean-video-test.cpp ../src/clean-video.cpp ../src/scene-layout.cpp)
+target_include_directories(clean-video-test PRIVATE ../src)
+add_test(NAME clean-video COMMAND clean-video-test)

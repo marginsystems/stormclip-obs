@@ -22,6 +22,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #pragma once
 
 #include "api-model.hpp"
+#include "clean-video-track.hpp"
 #include "scene-layout.hpp"
 
 #include <QCheckBox>
@@ -59,6 +60,12 @@ public:
 
 	/** Stop timers, cancel async callbacks, and block further frontend calls when OBS begins exiting. */
 	void prepareShutdown();
+	/** Synchronously attach Track 1 clean facecam before OBS starts its streaming output. */
+	void onStreamingStarting();
+	/** Synchronously detach Track 1 clean facecam once streaming stops or scene collection cleans up. */
+	void detachCleanVideoTrack();
+	/** Synchronously update Track 1 clean facecam source when the active scene changes. */
+	void syncCleanVideoSource();
 
 public slots:
 	/** Read OBS again: the profile, encoder, streaming service, and busy state. */
@@ -86,6 +93,7 @@ public slots:
 private slots:
 	void apply();
 	void toggleCleanAudio();
+	void toggleCleanVideo();
 	void connectAccount();
 	void disconnectAccount();
 	void linkRestream();
@@ -98,6 +106,7 @@ private:
 	void updateCleanAudioUi();
 	void updateSceneLayoutUi();
 	void updateSceneLayoutSyncNote();
+	void updateCleanVideoUi();
 	void clearPendingStop();
 	void preservePendingStop();
 	void pushSceneLayout(bool streaming, bool force = false);
@@ -175,6 +184,12 @@ private:
 	SwapLabel *layoutNote_ = nullptr;
 	QWidget *layoutSourcesBox_ = nullptr;
 	QVBoxLayout *layoutSourcesLayout_ = nullptr;
+	QPushButton *cleanVideoToggleBtn_ = nullptr;
+	SwapLabel *cleanVideoStatus_ = nullptr;
+	SwapLabel *cleanVideoNote_ = nullptr;
+	CleanVideoTrackController cleanVideoTrack_;
+	bool cleanVideoEnabled_ = false;
+	bool cleanVideoPendingRestart_ = false;
 	QPointer<QTimer> layoutDebounceTimer_;
 	RoleOverrides roleOverrides_;
 	ResolvedSceneLayout currentLayout_;

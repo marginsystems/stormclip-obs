@@ -22,7 +22,7 @@ It adds a **StormClip** dock to OBS Studio with five cards:
 2. **StormClip account & Restream ingest:** connect your StormClip account using an API key (`sck_...` from Dashboard → Integrations → API keys, stored in your macOS Keychain or Windows Credential Manager; on Ubuntu it is stored in a user-only (0600) file named `api-key` in OBS's module config folder, not in a keychain), see live Restream relay & Twitch/Kick/YouTube destination status, pick your nearest StormClip edge server, link OBS to StormClip Restream in one click, and update your stream title directly from OBS.
 3. **Instant live clip & OBS hotkey:** trigger a clip of the last `1m`, `2m`, or `5m` of your live StormClip recording right from the dock (the dock offers all three durations). The **StormClip: Clip Last Minute** hotkey in **OBS Settings → Hotkeys** is fixed at `1m` and has no duration choice.
 4. **Clean clip audio (multitrack music exclusion):** one click enables OBS's Custom Server VOD Track (a separate clip audio track distinct from your live stream track, at `128` kbps in Advanced mode or your stream audio bitrate in Simple mode) inside the `StormClip` profile so Restream carries a clean audio track alongside your live mix. Check any music source (such as Spotify or Background Music) in the dock to exclude it from the clip audio track without changing its live stream routing.
-5. **Clip layout (zero-KB scene telemetry):** reads your active OBS Program scene graph (including groups, nested scenes, crops, and bounds) and sends tiny JSON layout snapshots to StormClip (`PUT /v1/live/layout`) only when you go live, switch scenes, or move/resize/toggle a video source, so 9:16 stacked/crop/fit clips use exact coordinates with zero extra video bandwidth. Override any video source's role (`Facecam`, `Gameplay`, `Ignore`) in the dock for console capture cards, browser cameras, or VTuber windows.
+5. **Clip layout & Clean Facecam Layer:** reads your active OBS Program scene graph (including groups, nested scenes, crops, and bounds) and sends tiny JSON layout snapshots to StormClip (`PUT /v1/live/layout`) only when you go live, switch scenes, or move/resize/toggle a video source, so 9:16 stacked/crop/fit clips use exact coordinates with zero extra video bandwidth. Override any video source's role (`Facecam`, `Gameplay`, `Ignore`) in the dock for console capture cards, browser cameras, or VTuber windows. Optionally enable **Clean Facecam Layer** to send your active facecam at 720p (1200 kbps) on Enhanced RTMP v2 Video Track 1 while adjusting the main composed stream to 4800 kbps (same 6000 kbps total upload): ClipSwarm strips Track 1 before forwarding to Twitch/Kick/YouTube and uses the sharp 720p facecam directly for the top half of vertical stacked clips.
 
 Your own profile is never changed. Where the stream goes, your scenes and your audio setup carry over to the new profile as they are. To go back, pick your old profile in OBS's Profile menu.
 
@@ -31,7 +31,7 @@ The dock appears at the right side of OBS the first time the plugin runs. After 
 ## What is planned
 
 - One-click browser sign-in from the dock (no API key copy-paste).
-- Send the game and the camera as separate pictures, so a clip can show the whole game and a sharp camera.
+- Separate clean gameplay layer alongside the clean facecam layer.
 
 ## Requirements
 
