@@ -46,6 +46,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 namespace stormclip {
 
+class RevealBox;
 class SwapLabel;
 
 /** True only when STORMCLIP_SELFTEST points to an existing folder opted in with a .stormclip-selftest sentinel. */
@@ -95,7 +96,9 @@ private slots:
 	void toggleCleanAudio();
 	void toggleCleanVideo();
 	void connectAccount();
-	void disconnectAccount();
+	void logOut();
+	void startSwitch();
+	void cancelSwitch();
 	void linkRestream();
 	void saveStreamTitle();
 	void onServerSelectionChanged();
@@ -111,6 +114,14 @@ private:
 	void preservePendingStop();
 	void pushSceneLayout(bool streaming, bool force = false);
 	void updateAccountUi();
+	void updateAccountName();
+	void updateSwitchButtons();
+	QString accountName() const;
+	void takeView(RestreamView view);
+	void connectFailed(const QString &message);
+	void connectWithoutRestream(const std::string &key, uint64_t attempt);
+	void finishConnect(const std::string &key, RestreamView view);
+	void forgetSession();
 	void updateRestreamUi();
 	void updateClipUi();
 	void updatePollInterval();
@@ -123,6 +134,7 @@ private:
 
 	std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 	uint64_t generation_ = 0;
+	uint64_t connectSeq_ = 0;
 	uint64_t restreamSeq_ = 0;
 	uint64_t liveSeq_ = 0;
 	uint64_t layoutSeq_ = 0;
@@ -139,25 +151,33 @@ private:
 	QPushButton *button_ = nullptr;
 
 	// Account & Restream card
-	QWidget *connectPane_ = nullptr;
+	RevealBox *accountBox_ = nullptr;
+	SwapLabel *accountName_ = nullptr;
+	QPushButton *switchBtn_ = nullptr;
+	QPushButton *logOutBtn_ = nullptr;
+	RevealBox *connectBox_ = nullptr;
+	SwapLabel *connectHint_ = nullptr;
 	QLineEdit *apiKeyInput_ = nullptr;
 	QPushButton *connectBtn_ = nullptr;
-	QWidget *connectedPane_ = nullptr;
-	QPushButton *disconnectBtn_ = nullptr;
+	QPushButton *cancelSwitchBtn_ = nullptr;
+	RevealBox *connectedBox_ = nullptr;
+	RevealBox *restreamBox_ = nullptr;
 	SwapLabel *restreamStatus_ = nullptr;
 	QWidget *targetsRow_ = nullptr;
 	QHBoxLayout *targetsLayout_ = nullptr;
 	QWidget *restreamControls_ = nullptr;
 	QComboBox *serverCombo_ = nullptr;
+	SwapLabel *routeNote_ = nullptr;
+	RevealBox *linkedBox_ = nullptr;
+	RevealBox *linkBox_ = nullptr;
 	QPushButton *linkRestreamBtn_ = nullptr;
 	QLabel *linkedLabel_ = nullptr;
-	QWidget *titleRow_ = nullptr;
 	QLineEdit *titleInput_ = nullptr;
 	QPushButton *setTitleBtn_ = nullptr;
 	SwapLabel *accountNote_ = nullptr;
 
 	// Live Clip card
-	QFrame *clipCard_ = nullptr;
+	RevealBox *clipBox_ = nullptr;
 	QPushButton *clipMin1Btn_ = nullptr;
 	QPushButton *clipMin2Btn_ = nullptr;
 	QPushButton *clipMin5Btn_ = nullptr;
@@ -232,6 +252,8 @@ private:
 
 	bool applying_ = false;
 	bool connecting_ = false;
+	/** Another account's key is being asked for; the account in use stays until that key is accepted. */
+	bool switching_ = false;
 	bool linkingRestream_ = false;
 	bool savingTitle_ = false;
 	bool clipping_ = false;

@@ -19,6 +19,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "dock.hpp"
 
 #include "http.hpp"
+#include "reveal-box.hpp"
 #include "secrets.hpp"
 #include "setup.hpp"
 #include "swap-label.hpp"
@@ -36,6 +37,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QStyle>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -53,6 +55,30 @@ namespace {
 const char *const kDefaultApiBase = "https://stormclip.live";
 const char *const kDashboard = "https://stormclip.live/dashboard";
 const char *const kSelfTestSentinel = ".stormclip-selftest";
+/** The cards scroll up and down only, so the dock is never narrower than they are: nothing is cut off at the edge. */
+class CardScroll : public QScrollArea {
+public:
+	using QScrollArea::QScrollArea;
+
+	QSize minimumSizeHint() const override
+	{
+		QSize hint = QScrollArea::minimumSizeHint();
+		if (widget())
+			hint.setWidth(widget()->minimumSizeHint().width() + verticalScrollBar()->sizeHint().width());
+		return hint;
+	}
+
+protected:
+	bool eventFilter(QObject *watched, QEvent *event) override
+	{
+		if (watched == widget() && event->type() == QEvent::LayoutRequest)
+			updateGeometry();
+		return QScrollArea::eventFilter(watched, event);
+	}
+};
+
+/** The gap between two things in a card. */
+constexpr int kCardGap = 8;
 constexpr int kPollLiveMs = 10000;
 constexpr int kPollIdleMs = 45000;
 constexpr int kLayoutDebounceMs = 400;
@@ -100,10 +126,12 @@ std::filesystem::path findStormClipProfileDir()
 	const std::filesystem::path profilesRoot = curDir.parent_path();
 	std::error_code ec;
 	for (const auto &entry : std::filesystem::directory_iterator(profilesRoot, ec)) {
-		if (ec || !entry.is_directory(ec))
+		// Its own error: a folder without a basic.ini says nothing about the folders after it.
+		std::error_code entryEc;
+		if (!entry.is_directory(entryEc))
 			continue;
 		const std::filesystem::path iniPath = entry.path() / "basic.ini";
-		if (!std::filesystem::is_regular_file(iniPath, ec))
+		if (!std::filesystem::is_regular_file(iniPath, entryEc))
 			continue;
 		config_t *cfg = nullptr;
 		if (config_open(&cfg, iniPath.u8string().c_str(), CONFIG_OPEN_EXISTING) != CONFIG_SUCCESS || !cfg)
@@ -141,6 +169,31 @@ bool writePendingStormClipServiceFile(const std::string &serverUrl, const std::s
 	return writeStormClipServiceFileAt(findStormClipProfileDir(), serverUrl, streamKey);
 }
 
+/** Take a key that was saved for the StormClip profile's next load back out of its service.json. */
+void unsavePendingStormClipService(const std::string &streamKey)
+{
+	char *curNameRaw = obs_frontend_get_current_profile();
+	const std::string curName = curNameRaw ? curNameRaw : "";
+	bfree(curNameRaw);
+	if (curName == kProfileName) {
+		// The file goes back to what OBS streams with now.
+		obs_frontend_save_streaming_service();
+		return;
+	}
+
+	const std::filesystem::path dir = findStormClipProfileDir();
+	if (dir.empty())
+		return;
+	const std::string path = (dir / "service.json").u8string();
+	OBSDataAutoRelease data = obs_data_create_from_json_file(path.c_str());
+	OBSDataAutoRelease settings = data ? obs_data_get_obj(data, "settings") : nullptr;
+	if (!settings || streamKey != obs_data_get_string(settings, "key"))
+		return;
+	obs_data_set_string(settings, "key", "");
+	if (!obs_data_save_json_safe(data, path.c_str(), "tmp", "bak"))
+		obs_log(LOG_WARNING, "could not take the old account's Restream key out of StormClip service.json");
+}
+
 bool ensureStormClipProfileActive()
 {
 	char *curNameRaw = obs_frontend_get_current_profile();
@@ -172,6 +225,20 @@ bool ensureStormClipProfileActive()
 	if (!before.empty() && after != before)
 		obs_frontend_set_current_profile(before.c_str());
 	return false;
+}
+
+/** Why a key could not be tried or was not taken, in words for the dock. */
+QString connectErrorText(const HttpResponse &resp)
+{
+	if (!resp.error.empty()) {
+		obs_log(LOG_WARNING, "account connect network error: %s", redactSecrets(resp.error).c_str());
+		return tr_("Dock.NetworkFailed").arg(QString::fromStdString(resp.error));
+	}
+	if (resp.status == 401 || resp.status == 403)
+		return tr_("Dock.AuthFailed");
+	const std::string said = parseErrorMessage(resp.body);
+	return said.empty() ? tr_("Dock.NetworkFailed").arg(QString("HTTP %1").arg(resp.status))
+			    : QString::fromStdString(said);
 }
 
 struct ScopeReset {
@@ -234,6 +301,8 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	auto *headerLayout = new QHBoxLayout(header);
 	headerLayout->setContentsMargins(12, 10, 12, 8);
 	headerLayout->setSpacing(6);
+	// As tall signed out, without the badge and the refresh button, as with them: the cards below keep their place.
+	header->setMinimumHeight(10 + 24 + 8);
 
 	auto *brand = new QLabel(tr_("Dock.Title"), header);
 	brand->setObjectName(QStringLiteral("scBrand"));
@@ -257,7 +326,7 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	outer->addWidget(header);
 
 	// Scrollable body
-	auto *scroll = new QScrollArea(this);
+	auto *scroll = new CardScroll(this);
 	scroll->setObjectName(QStringLiteral("scScroll"));
 	scroll->setFrameShape(QFrame::NoFrame);
 	scroll->setWidgetResizable(true);
@@ -304,109 +373,150 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	accountHeader->setSpacing(6);
 	accountHeader->addWidget(makeSectionHeader(tr_("Dock.SectionAccount"), accountCard));
 	accountHeader->addStretch(1);
-	disconnectBtn_ = new QPushButton(tr_("Dock.Disconnect"), accountCard);
-	disconnectBtn_->setObjectName(QStringLiteral("scLinkBtn"));
-	disconnectBtn_->setVisible(false);
-	accountHeader->addWidget(disconnectBtn_);
 	accountLayout->addLayout(accountHeader);
+	// The boxes below bring their own gap, so a closed one leaves none behind.
+	accountLayout->setSpacing(0);
 
-	// Signed-out pane
-	connectPane_ = new QWidget(accountCard);
-	auto *connectLayout = new QVBoxLayout(connectPane_);
-	connectLayout->setContentsMargins(0, 0, 0, 0);
+	// Which account this is, and the two ways out of it
+	accountBox_ = new RevealBox(kCardGap, accountCard);
+	auto *accountRow = new QHBoxLayout();
+	accountRow->setSpacing(6);
+	accountName_ = new SwapLabel(accountBox_->content());
+	accountName_->setObjectName(QStringLiteral("scAccountName"));
+	accountName_->setSingleLine(true);
+	switchBtn_ = new QPushButton(tr_("Dock.SwitchAccount"), accountBox_->content());
+	switchBtn_->setObjectName(QStringLiteral("scLinkBtn"));
+	logOutBtn_ = new QPushButton(tr_("Dock.LogOut"), accountBox_->content());
+	logOutBtn_->setObjectName(QStringLiteral("scLinkBtn"));
+	logOutBtn_->setProperty("danger", true);
+	accountRow->addWidget(accountName_, 1);
+	accountRow->addWidget(switchBtn_);
+	accountRow->addWidget(logOutBtn_);
+	accountBox_->contentLayout()->addLayout(accountRow);
+	accountLayout->addWidget(accountBox_);
+
+	// Signed out, or pasting another account's key
+	connectBox_ = new RevealBox(kCardGap, accountCard);
+	QWidget *connectPane = connectBox_->content();
+	auto *connectLayout = connectBox_->contentLayout();
 	connectLayout->setSpacing(8);
 
-	auto *connectHint = new QLabel(tr_("Dock.ConnectHint"), connectPane_);
-	connectHint->setObjectName(QStringLiteral("scMuted"));
-	connectHint->setWordWrap(true);
+	connectHint_ = new SwapLabel(connectPane);
+	connectHint_->setSecondary(true);
+	connectHint_->setText(tr_("Dock.ConnectHint"));
 
-	apiKeyInput_ = new QLineEdit(connectPane_);
+	apiKeyInput_ = new QLineEdit(connectPane);
 	apiKeyInput_->setObjectName(QStringLiteral("scInput"));
 	apiKeyInput_->setEchoMode(QLineEdit::Password);
 	apiKeyInput_->setPlaceholderText(tr_("Dock.ApiKeyPlaceholder"));
 
 	auto *connectActions = new QHBoxLayout();
 	connectActions->setSpacing(6);
-	connectBtn_ = new QPushButton(tr_("Dock.Connect"), connectPane_);
+	connectBtn_ = new QPushButton(tr_("Dock.Connect"), connectPane);
 	connectBtn_->setObjectName(QStringLiteral("scPrimaryBtn"));
-	auto *getKeyBtn = new QPushButton(tr_("Dock.GetKey"), connectPane_);
+	auto *getKeyBtn = new QPushButton(tr_("Dock.GetKey"), connectPane);
 	getKeyBtn->setObjectName(QStringLiteral("scSecondaryBtn"));
+	cancelSwitchBtn_ = new QPushButton(tr_("Dock.CancelSwitch"), connectPane);
+	cancelSwitchBtn_->setObjectName(QStringLiteral("scSecondaryBtn"));
+	cancelSwitchBtn_->setVisible(false);
 	connectActions->addWidget(connectBtn_, 1);
 	connectActions->addWidget(getKeyBtn);
 
-	connectLayout->addWidget(connectHint);
-	connectLayout->addWidget(apiKeyInput_);
+	connectLayout->addWidget(connectHint_);
+	auto *keyRow = new QHBoxLayout();
+	keyRow->setSpacing(6);
+	keyRow->addWidget(apiKeyInput_, 1);
+	keyRow->addWidget(cancelSwitchBtn_);
+	connectLayout->addLayout(keyRow);
 	connectLayout->addLayout(connectActions);
-	accountLayout->addWidget(connectPane_);
+	accountLayout->addWidget(connectBox_);
 
-	// Signed-in pane
-	connectedPane_ = new QWidget(accountCard);
-	connectedPane_->setVisible(false);
-	auto *connectedLayout = new QVBoxLayout(connectedPane_);
-	connectedLayout->setContentsMargins(0, 0, 0, 0);
-	connectedLayout->setSpacing(8);
+	// Signed in: Restream
+	connectedBox_ = new RevealBox(kCardGap, accountCard);
+	QWidget *connectedPane = connectedBox_->content();
+	auto *connectedLayout = connectedBox_->contentLayout();
+	connectedLayout->setSpacing(0);
 
-	restreamStatus_ = new SwapLabel(connectedPane_);
+	restreamStatus_ = new SwapLabel(connectedPane);
 	connectedLayout->addWidget(restreamStatus_);
 
-	targetsRow_ = new QWidget(connectedPane_);
+	// What an account with Restream has under that line; it opens once the server has answered.
+	restreamBox_ = new RevealBox(kCardGap, connectedPane);
+	QWidget *restreamPane = restreamBox_->content();
+	auto *restreamLayout = restreamBox_->contentLayout();
+	restreamLayout->setSpacing(8);
+
+	targetsRow_ = new QWidget(restreamPane);
 	targetsLayout_ = new QHBoxLayout(targetsRow_);
 	targetsLayout_->setContentsMargins(0, 0, 0, 0);
 	targetsLayout_->setSpacing(6);
 	targetsRow_->setVisible(false);
-	connectedLayout->addWidget(targetsRow_);
+	restreamLayout->addWidget(targetsRow_);
 
-	restreamControls_ = new QWidget(connectedPane_);
+	restreamControls_ = new QWidget(restreamPane);
 	auto *rcLayout = new QVBoxLayout(restreamControls_);
 	rcLayout->setContentsMargins(0, 0, 0, 0);
-	rcLayout->setSpacing(6);
+	rcLayout->setSpacing(0);
 
 	serverCombo_ = new QComboBox(restreamControls_);
 	serverCombo_->setObjectName(QStringLiteral("scCombo"));
-	linkedLabel_ = new QLabel(restreamControls_);
+	linkedBox_ = new RevealBox(6, restreamControls_);
+	linkedLabel_ = new QLabel(linkedBox_->content());
 	linkedLabel_->setObjectName(QStringLiteral("scLinked"));
 	linkedLabel_->setWordWrap(true);
-	linkedLabel_->setVisible(false);
-	linkRestreamBtn_ = new QPushButton(tr_("Dock.RestreamLink"), restreamControls_);
+	linkedBox_->contentLayout()->addWidget(linkedLabel_);
+	linkBox_ = new RevealBox(6, restreamControls_);
+	linkRestreamBtn_ = new QPushButton(tr_("Dock.RestreamLink"), linkBox_->content());
+	linkBox_->contentLayout()->addWidget(linkRestreamBtn_);
 	linkRestreamBtn_->setObjectName(QStringLiteral("scSecondaryBtn"));
 
-	rcLayout->addWidget(serverCombo_);
-	rcLayout->addWidget(linkedLabel_);
-	rcLayout->addWidget(linkRestreamBtn_);
-	connectedLayout->addWidget(restreamControls_);
+	routeNote_ = new SwapLabel(restreamControls_);
 
-	titleRow_ = new QWidget(connectedPane_);
-	auto *titleLayout = new QHBoxLayout(titleRow_);
+	rcLayout->addWidget(serverCombo_);
+	rcLayout->addSpacing(6);
+	rcLayout->addWidget(routeNote_);
+	rcLayout->addWidget(linkedBox_);
+	rcLayout->addWidget(linkBox_);
+	restreamLayout->addWidget(restreamControls_);
+
+	auto *titleRow = new QWidget(restreamPane);
+	auto *titleLayout = new QHBoxLayout(titleRow);
 	titleLayout->setContentsMargins(0, 0, 0, 0);
 	titleLayout->setSpacing(6);
-	titleInput_ = new QLineEdit(titleRow_);
+	titleInput_ = new QLineEdit(titleRow);
 	titleInput_->setObjectName(QStringLiteral("scInput"));
 	titleInput_->setPlaceholderText(tr_("Dock.TitlePlaceholder"));
-	setTitleBtn_ = new QPushButton(tr_("Dock.SetTitle"), titleRow_);
+	setTitleBtn_ = new QPushButton(tr_("Dock.SetTitle"), titleRow);
 	setTitleBtn_->setObjectName(QStringLiteral("scSecondaryBtn"));
 	titleLayout->addWidget(titleInput_, 1);
 	titleLayout->addWidget(setTitleBtn_);
-	connectedLayout->addWidget(titleRow_);
+	restreamLayout->addWidget(titleRow);
+	connectedLayout->addWidget(restreamBox_);
 
-	accountLayout->addWidget(connectedPane_);
+	accountLayout->addWidget(connectedBox_);
 
+	accountLayout->addSpacing(kCardGap);
 	accountNote_ = new SwapLabel(accountCard);
 	accountNote_->setSecondary(true);
 	accountLayout->addWidget(accountNote_);
-	body->addWidget(accountCard);
+	auto *accountSection = new QVBoxLayout();
+	accountSection->setSpacing(0);
+	accountSection->addWidget(accountCard);
 
-	// Card 3: Live Clip (shown when connected)
+	// Card 3: Live Clip (open when connected)
 	QVBoxLayout *clipLayout = nullptr;
-	clipCard_ = makeCard(content, &clipLayout);
-	clipCard_->setVisible(false);
+	clipBox_ = new RevealBox(body->spacing(), content);
+	auto *clipCard = makeCard(clipBox_->content(), &clipLayout);
+	clipBox_->contentLayout()->addWidget(clipCard);
+	accountSection->addWidget(clipBox_);
 
 	auto *clipHeader = new QHBoxLayout();
 	clipHeader->setSpacing(4);
-	clipHeader->addWidget(makeSectionHeader(tr_("Dock.SectionClip"), clipCard_));
+	clipHeader->addWidget(makeSectionHeader(tr_("Dock.SectionClip"), clipCard));
 	clipHeader->addStretch(1);
 
 	auto makeDurBtn = [&](const QString &label, int minutes) {
-		auto *b = new QPushButton(label, clipCard_);
+		auto *b = new QPushButton(label, clipCard);
 		b->setObjectName(QStringLiteral("scPillBtn"));
 		b->setCheckable(true);
 		connect(b, &QPushButton::clicked, this, [this, minutes]() { setClipMinutes(minutes); });
@@ -420,18 +530,18 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	clipHeader->addWidget(clipMin5Btn_);
 	clipLayout->addLayout(clipHeader);
 
-	clipBtn_ = new QPushButton(tr_("Dock.ClipNow").arg(1), clipCard_);
+	clipBtn_ = new QPushButton(tr_("Dock.ClipNow").arg(1), clipCard);
 	clipBtn_->setObjectName(QStringLiteral("scClipBtn"));
-	clipNote_ = new SwapLabel(clipCard_);
+	clipNote_ = new SwapLabel(clipCard);
 	clipNote_->setSecondary(true);
-	auto *hotkeyHint = new QLabel(tr_("Dock.HotkeyHint"), clipCard_);
+	auto *hotkeyHint = new QLabel(tr_("Dock.HotkeyHint"), clipCard);
 	hotkeyHint->setObjectName(QStringLiteral("scHint"));
 	hotkeyHint->setWordWrap(true);
 
 	clipLayout->addWidget(clipBtn_);
 	clipLayout->addWidget(clipNote_);
 	clipLayout->addWidget(hotkeyHint);
-	body->addWidget(clipCard_);
+	body->addLayout(accountSection);
 
 	// Card 4: Clean Clip Audio (Enhanced RTMP v2 multitrack via OBS Custom Server VOD Track)
 	QVBoxLayout *cleanLayout = nullptr;
@@ -539,7 +649,9 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	connect(refreshBtn_, &QPushButton::clicked, this, &Dock::syncCloud);
 	connect(connectBtn_, &QPushButton::clicked, this, &Dock::connectAccount);
 	connect(apiKeyInput_, &QLineEdit::returnPressed, this, &Dock::connectAccount);
-	connect(disconnectBtn_, &QPushButton::clicked, this, &Dock::disconnectAccount);
+	connect(switchBtn_, &QPushButton::clicked, this, &Dock::startSwitch);
+	connect(cancelSwitchBtn_, &QPushButton::clicked, this, &Dock::cancelSwitch);
+	connect(logOutBtn_, &QPushButton::clicked, this, &Dock::logOut);
 	connect(linkRestreamBtn_, &QPushButton::clicked, this, &Dock::linkRestream);
 	connect(serverCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
 		&Dock::onServerSelectionChanged);
@@ -698,7 +810,17 @@ void Dock::applyStyle()
 	padding: 2px 4px;
 }
 #stormclipDock #scLinkBtn:hover {
+	color: #e5e9f0;
+}
+#stormclipDock #scLinkBtn[danger="true"]:hover {
 	color: #f87171;
+}
+#stormclipDock #scLinkBtn:disabled {
+	color: rgba(180, 188, 200, 0.38);
+}
+#stormclipDock #scAccountName QLabel {
+	font-size: 13px;
+	font-weight: 600;
 }
 #stormclipDock #scPillBtn {
 	background-color: rgba(128, 128, 128, 0.14);
@@ -800,6 +922,8 @@ void Dock::prepareShutdown()
 		button_->setEnabled(false);
 	if (connectBtn_)
 		connectBtn_->setEnabled(false);
+	if (switchBtn_)
+		switchBtn_->setEnabled(false);
 	if (linkRestreamBtn_)
 		linkRestreamBtn_->setEnabled(false);
 	if (clipBtn_)
@@ -1592,48 +1716,82 @@ void Dock::loadAccount()
 
 void Dock::updateAccountUi()
 {
-	const bool canDisconnect = !apiKey_.empty();
-	const bool signedIn = canDisconnect && !authRejected_;
-	connectPane_->setVisible(!canDisconnect);
-	connectedPane_->setVisible(canDisconnect);
-	disconnectBtn_->setVisible(canDisconnect);
-	disconnectBtn_->setEnabled(!linkingRestream_);
+	const bool connected = !apiKey_.empty();
+	const bool signedIn = connected && !authRejected_;
 	refreshBtn_->setVisible(signedIn);
-	clipCard_->setVisible(signedIn);
 	connectBtn_->setEnabled(!connecting_);
-	connectBtn_->setText(tr_(connecting_ ? "Dock.Connecting" : "Dock.Connect"));
+	apiKeyInput_->setEnabled(!connecting_);
+	updateAccountName();
 	updateRestreamUi();
 	updateClipUi();
+
+	// What a box holds is settled before the box opens on it.
+	const bool askForKey = !connected || switching_;
+	if (askForKey && !connectBox_->isOpen())
+		cancelSwitchBtn_->setVisible(switching_);
+	else if (!switching_ && !connected)
+		cancelSwitchBtn_->setVisible(false);
+	if (askForKey) {
+		connectHint_->setText(!switching_               ? tr_("Dock.ConnectHint")
+				      : accountName().isEmpty() ? tr_("Dock.SwitchHintNoName")
+								: tr_("Dock.SwitchHint").arg(accountName()));
+	}
+	accountBox_->setOpen(!askForKey);
+	connectBox_->setOpen(askForKey);
+	connectedBox_->setOpen(!askForKey);
+	clipBox_->setOpen(signedIn);
+	updateSwitchButtons();
 	updatePollInterval();
+}
+
+/** The account's name, or nothing when the server has none to show. */
+QString Dock::accountName() const
+{
+	return restreamView_ ? QString::fromStdString(restreamView_->accountName) : QString();
+}
+
+void Dock::updateAccountName()
+{
+	if (apiKey_.empty())
+		return;
+	const QString name = accountName().isEmpty() ? tr_("Dock.ThisAccount") : accountName();
+	accountName_->setText(name);
+	accountName_->setToolTip(name);
+}
+
+void Dock::updateSwitchButtons()
+{
+	// Mid-stream OBS goes on sending to the account it started on, while the title and the clips here would go to
+	// the new one. So the account only changes between streams.
+	const bool streaming = !shuttingDown_ && obs_frontend_streaming_active();
+	switchBtn_->setEnabled(!linkingRestream_ && !streaming);
+	switchBtn_->setToolTip(streaming ? tr_("Dock.SwitchWhileLive") : QString());
+	logOutBtn_->setEnabled(!linkingRestream_);
 }
 
 void Dock::updateRestreamUi()
 {
 	if (apiKey_.empty())
 		return;
+	updateAccountName();
+	updateSwitchButtons();
 
 	if (authRejected_) {
 		restreamStatus_->setText(tr_("Dock.AuthFailed"));
-		targetsRow_->setVisible(false);
-		restreamControls_->setVisible(false);
-		titleRow_->setVisible(false);
+		restreamBox_->setOpen(false);
 		return;
 	}
 
 	if (!restreamView_) {
 		restreamStatus_->setText(tr_("Dock.Connecting"));
-		targetsRow_->setVisible(false);
-		restreamControls_->setVisible(false);
-		titleRow_->setVisible(false);
+		restreamBox_->setOpen(false);
 		return;
 	}
 
 	const RestreamView &view = *restreamView_;
 	if (view.locked) {
 		restreamStatus_->setText(tr_("Dock.RestreamLocked"));
-		targetsRow_->setVisible(false);
-		restreamControls_->setVisible(false);
-		titleRow_->setVisible(false);
+		restreamBox_->setOpen(false);
 		return;
 	}
 
@@ -1710,11 +1868,11 @@ void Dock::updateRestreamUi()
 	restreamControls_->setVisible(!view.servers.empty());
 	onServerSelectionChanged();
 
-	titleRow_->setVisible(true);
 	if (!titleEdited_ && !titleInput_->hasFocus()) {
 		titleInput_->setText(QString::fromStdString(view.title));
 	}
 	setTitleBtn_->setEnabled(!savingTitle_);
+	restreamBox_->setOpen(true);
 }
 
 void Dock::onServerSelectionChanged()
@@ -1732,14 +1890,23 @@ void Dock::onServerSelectionChanged()
 	const bool exactServer = keyMatches &&
 				 normalizeRtmpUrl(svc.server) == normalizeRtmpUrl(selectedUrl.toStdString());
 
+	switch (streamRoute(svc.keyId, svc.hasKey, view)) {
+	case StreamRoute::OtherKey:
+		routeNote_->setText(accountName().isEmpty() ? tr_("Dock.RouteOtherKeyNoName")
+							    : tr_("Dock.RouteOtherKey").arg(accountName()));
+		break;
+	case StreamRoute::Elsewhere:
+		routeNote_->setText(tr_("Dock.RouteElsewhere"));
+		break;
+	default:
+		routeNote_->setText(QString());
+		break;
+	}
+
 	if (exactServer) {
 		const std::string serverName = matchingServerName(svc.server, view);
 		linkedLabel_->setText(tr_("Dock.RestreamLinked").arg(QString::fromStdString(serverName)));
-		linkedLabel_->setVisible(true);
-		linkRestreamBtn_->setVisible(false);
 	} else {
-		linkedLabel_->setVisible(false);
-		linkRestreamBtn_->setVisible(true);
 		linkRestreamBtn_->setEnabled(!linkingRestream_ && !current.busy);
 		if (linkingRestream_)
 			linkRestreamBtn_->setText(tr_("Dock.RestreamLinking"));
@@ -1748,6 +1915,8 @@ void Dock::onServerSelectionChanged()
 		else
 			linkRestreamBtn_->setText(tr_("Dock.RestreamLink"));
 	}
+	linkedBox_->setOpen(exactServer);
+	linkBox_->setOpen(!exactServer);
 }
 
 void Dock::updateClipUi()
@@ -1776,6 +1945,40 @@ void Dock::setClipMinutes(int minutes)
 	updateClipUi();
 }
 
+void Dock::startSwitch()
+{
+	if (shuttingDown_ || switching_ || connecting_ || linkingRestream_ || apiKey_.empty())
+		return;
+	if (obs_frontend_streaming_active()) {
+		accountNote_->setText(tr_("Dock.SwitchWhileLive"));
+		return;
+	}
+	switching_ = true;
+	accountNote_->setText(QString());
+	updateAccountUi();
+	apiKeyInput_->setFocus();
+}
+
+void Dock::cancelSwitch()
+{
+	if (shuttingDown_ || !switching_)
+		return;
+	// An answer still on its way is for a key the person no longer wants.
+	++connectSeq_;
+	switching_ = false;
+	connecting_ = false;
+	apiKeyInput_->clear();
+	accountNote_->setText(QString());
+	updateAccountUi();
+}
+
+void Dock::connectFailed(const QString &message)
+{
+	connecting_ = false;
+	accountNote_->setText(message);
+	updateAccountUi();
+}
+
 void Dock::connectAccount()
 {
 	if (connecting_ || shuttingDown_)
@@ -1787,10 +1990,11 @@ void Dock::connectAccount()
 	}
 
 	connecting_ = true;
-	accountNote_->setText(QString());
+	accountNote_->setText(tr_("Dock.Connecting"));
 	updateAccountUi();
 
-	const uint64_t gen = ++generation_;
+	// Counted apart from generation_: while another key is tried, the account in use goes on as it was.
+	const uint64_t attempt = ++connectSeq_;
 	QPointer<Dock> self(this);
 	auto alive = alive_;
 	HttpRequest req;
@@ -1798,170 +2002,114 @@ void Dock::connectAccount()
 	req.url = apiBaseUrl() + "/v1/restream";
 	req.bearerToken = key;
 
-	httpSend(std::move(req), [self, alive, gen, key](HttpResponse resp) {
+	httpSend(std::move(req), [self, alive, attempt, key](HttpResponse resp) {
 		if (!alive->load())
 			return;
 		QMetaObject::invokeMethod(
 			qApp,
-			[self, alive, gen, key, resp = std::move(resp)]() {
-				if (!self || !alive->load() || self->shuttingDown_ || self->generation_ != gen)
+			[self, alive, attempt, key, resp = std::move(resp)]() {
+				if (!self || !alive->load() || self->shuttingDown_ || self->connectSeq_ != attempt)
 					return;
-				self->connecting_ = false;
-				if (!resp.error.empty()) {
-					obs_log(LOG_WARNING, "account connect network error: %s",
-						redactSecrets(resp.error).c_str());
-					self->accountNote_->setText(
-						tr_("Dock.NetworkFailed").arg(QString::fromStdString(resp.error)));
-					self->updateAccountUi();
-					return;
-				}
-				if (resp.status == 401 || resp.status == 403) {
-					self->accountNote_->setText(tr_("Dock.AuthFailed"));
-					self->updateAccountUi();
-					return;
-				}
-				// 200 (RestreamView or {locked:true}) or 404 (valid account without restream enabled)
-				// both confirm the API key is authenticated; verify 404 via /v1/live before accepting.
-				if (resp.status == 200) {
-					auto view = parseRestreamView(resp.body);
-					if (!view) {
-						self->accountNote_->setText(
+				if (resp.error.empty() && resp.status == 200) {
+					if (auto view = parseRestreamView(resp.body))
+						self->finishConnect(key, std::move(*view));
+					else
+						self->connectFailed(
 							tr_("Dock.NetworkFailed").arg(QStringLiteral("bad response")));
-						self->updateAccountUi();
-						return;
-					}
-					if (!saveApiKey(key)) {
-						self->accountNote_->setText(tr_("Dock.KeychainFailed"));
-						self->updateAccountUi();
-						return;
-					}
-					self->apiKey_ = key;
-					self->apiKeyInput_->clear();
-					self->restreamView_ = std::move(*view);
-					self->accountNote_->setText(QString());
-					self->updateAccountUi();
-					self->updateSceneLayoutSyncNote();
-					self->updateHeaderBadge();
-					self->fetchLiveRecordings();
-					if (obs_frontend_streaming_active()) {
-						if (self->stopPushPending_ &&
-						    !matchesAccountIdentity(self->pendingStopRestreamKeyId_,
-									    self->pendingStopKeyPrefix_, key,
-									    self->restreamView_))
-							self->clearPendingStop();
-						self->pushSceneLayout(true, true);
-					} else if (self->stopPushPending_) {
-						// Never replay a previous account's pending stop onto a different account.
-						if (matchesAccountIdentity(self->pendingStopRestreamKeyId_,
-									   self->pendingStopKeyPrefix_, key,
-									   self->restreamView_)) {
-							self->pushSceneLayout(false, true);
-						} else {
-							self->clearPendingStop();
-							self->updateSceneLayoutSyncNote();
-						}
-					}
 					return;
 				}
-				if (resp.status == 404) {
-					// Key may still be valid on an account without restream enabled; check /v1/live.
-					HttpRequest liveReq;
-					liveReq.method = "GET";
-					liveReq.url = self->apiBaseUrl() + "/v1/live";
-					liveReq.bearerToken = key;
-					self->connecting_ = true;
-					self->updateAccountUi();
-					httpSend(std::move(liveReq), [self, alive, gen, key](HttpResponse liveResp) {
-						if (!alive->load())
-							return;
-						QMetaObject::invokeMethod(
-							qApp,
-							[self, alive, gen, key, liveResp = std::move(liveResp)]() {
-								if (!self || !alive->load() || self->shuttingDown_ ||
-								    self->generation_ != gen)
-									return;
-								self->connecting_ = false;
-								if (liveResp.status == 200) {
-									if (!saveApiKey(key)) {
-										self->accountNote_->setText(
-											tr_("Dock.KeychainFailed"));
-										self->updateAccountUi();
-										return;
-									}
-									self->apiKey_ = key;
-									self->apiKeyInput_->clear();
-									++self->restreamSeq_;
-									++self->liveSeq_;
-									RestreamView locked;
-									locked.locked = true;
-									self->restreamView_ = locked;
-									if (auto recs =
-										    parseLiveRecordings(liveResp.body))
-										self->activeRecording_ =
-											pickActiveRecording(*recs);
-									self->accountNote_->setText(QString());
-									self->updateAccountUi();
-									self->updateSceneLayoutSyncNote();
-									self->updateHeaderBadge();
-									if (obs_frontend_streaming_active()) {
-										if (self->stopPushPending_ &&
-										    !matchesAccountIdentity(
-											    self->pendingStopRestreamKeyId_,
-											    self->pendingStopKeyPrefix_,
-											    key, self->restreamView_))
-											self->clearPendingStop();
-										self->pushSceneLayout(true, true);
-									} else if (self->stopPushPending_) {
-										// Non-restream account: only retry an unkeyed stop owned by this key.
-										if (matchesAccountIdentity(
-											    self->pendingStopRestreamKeyId_,
-											    self->pendingStopKeyPrefix_,
-											    key, self->restreamView_)) {
-											self->pushSceneLayout(false,
-													      true);
-										} else {
-											self->clearPendingStop();
-											self->updateSceneLayoutSyncNote();
-										}
-									}
-									return;
-								}
-								if (!liveResp.error.empty()) {
-									self->accountNote_->setText(
-										tr_("Dock.NetworkFailed")
-											.arg(QString::fromStdString(
-												liveResp.error)));
-								} else if (liveResp.status == 401 ||
-									   liveResp.status == 403) {
-									self->accountNote_->setText(
-										tr_("Dock.AuthFailed"));
-								} else {
-									const std::string err =
-										parseErrorMessage(liveResp.body);
-									self->accountNote_->setText(
-										err.empty()
-											? tr_("Dock.NetworkFailed")
-												  .arg(QString("HTTP %1")
-													       .arg(liveResp.status))
-											: QString::fromStdString(err));
-								}
-								self->updateAccountUi();
-							},
-							Qt::QueuedConnection);
-					});
+				// 404: Restream is not for this account, or the key is no account's. /v1/live tells which.
+				if (resp.error.empty() && resp.status == 404) {
+					self->connectWithoutRestream(key, attempt);
 					return;
 				}
-				const std::string err = parseErrorMessage(resp.body);
-				self->accountNote_->setText(
-					err.empty() ? tr_("Dock.NetworkFailed").arg(QString("HTTP %1").arg(resp.status))
-						    : QString::fromStdString(err));
-				self->updateAccountUi();
+				self->connectFailed(connectErrorText(resp));
 			},
 			Qt::QueuedConnection);
 	});
 }
 
-void Dock::resetAccountSession(const QString &accountMessage)
+void Dock::connectWithoutRestream(const std::string &key, uint64_t attempt)
+{
+	QPointer<Dock> self(this);
+	auto alive = alive_;
+	HttpRequest req;
+	req.method = "GET";
+	req.url = apiBaseUrl() + "/v1/live";
+	req.bearerToken = key;
+
+	httpSend(std::move(req), [self, alive, attempt, key](HttpResponse resp) {
+		if (!alive->load())
+			return;
+		QMetaObject::invokeMethod(
+			qApp,
+			[self, alive, attempt, key, resp = std::move(resp)]() {
+				if (!self || !alive->load() || self->shuttingDown_ || self->connectSeq_ != attempt)
+					return;
+				if (!resp.error.empty() || resp.status != 200) {
+					self->connectFailed(connectErrorText(resp));
+					return;
+				}
+				RestreamView locked;
+				locked.locked = true;
+				self->finishConnect(key, std::move(locked));
+			},
+			Qt::QueuedConnection);
+	});
+}
+
+/** The key is an account's: from here on the dock is that account. */
+void Dock::finishConnect(const std::string &key, RestreamView view)
+{
+	const bool switched = switching_;
+	// The stream began while the key was being checked.
+	if (switched && obs_frontend_streaming_active()) {
+		connectFailed(tr_("Dock.SwitchWhileLive"));
+		return;
+	}
+	if (!saveApiKey(key)) {
+		connectFailed(tr_("Dock.KeychainFailed"));
+		return;
+	}
+	// Another account's stream key, still waiting to go into OBS, must not arrive there later: not from here, and
+	// not from the profile's file when OBS next loads it.
+	if (pendingRestreamLink_.has_value() && extractRestreamKeyId(pendingRestreamLink_->streamKey) != view.keyId) {
+		if (pendingRestreamLink_->persistedOnDisk)
+			unsavePendingStormClipService(pendingRestreamLink_->streamKey);
+		std::fill(pendingRestreamLink_->streamKey.begin(), pendingRestreamLink_->streamKey.end(), '\0');
+		pendingRestreamLink_.reset();
+	}
+	if (switched)
+		forgetSession();
+	connecting_ = false;
+	switching_ = false;
+	++restreamSeq_;
+	++liveSeq_;
+	apiKey_ = key;
+	apiKeyInput_->clear();
+	restreamView_ = std::move(view);
+	// An account without Restream has no button here that changes where OBS streams, so it is said once.
+	const bool strandedKey = switched && restreamView_->locked && !readCurrentService().keyId.empty();
+	accountNote_->setText(strandedKey ? tr_("Dock.RouteLeftBehind") : QString());
+	updateAccountUi();
+	updateSceneLayoutSyncNote();
+	updateHeaderBadge();
+	fetchLiveRecordings();
+
+	if (stopPushPending_ &&
+	    !matchesAccountIdentity(pendingStopRestreamKeyId_, pendingStopKeyPrefix_, apiKey_, restreamView_)) {
+		// Never replay a previous account's pending stop onto a different account.
+		clearPendingStop();
+		updateSceneLayoutSyncNote();
+	}
+	if (obs_frontend_streaming_active())
+		pushSceneLayout(true, true);
+	else if (stopPushPending_)
+		pushSceneLayout(false, true);
+}
+
+/** Drop everything that belongs to the account in use. What the dock shows is the caller's to update. */
+void Dock::forgetSession()
 {
 	preservePendingStop();
 	++generation_;
@@ -1976,6 +2124,19 @@ void Dock::resetAccountSession(const QString &accountMessage)
 	sentLiveThisStream_ = false;
 	layoutSyncedLive_ = false;
 	lastLayoutPushFailed_ = false;
+	restreamView_.reset();
+	activeRecording_.reset();
+	titleEdited_ = false;
+	linkingRestream_ = false;
+	savingTitle_ = false;
+	clipping_ = false;
+	authRejected_ = false;
+	clipNote_->setText(QString());
+}
+
+void Dock::resetAccountSession(const QString &accountMessage)
+{
+	forgetSession();
 	if (pendingRestreamLink_.has_value()) {
 		const bool saved = pendingRestreamLink_->persistedOnDisk ||
 				   writePendingStormClipServiceFile(pendingRestreamLink_->serverUrl,
@@ -1985,16 +2146,10 @@ void Dock::resetAccountSession(const QString &accountMessage)
 			pendingRestreamLink_.reset();
 		}
 	}
-	restreamView_.reset();
-	activeRecording_.reset();
-	titleEdited_ = false;
+	++connectSeq_;
 	connecting_ = false;
-	linkingRestream_ = false;
-	savingTitle_ = false;
-	clipping_ = false;
-	authRejected_ = false;
+	switching_ = false;
 	accountNote_->setText(accountMessage);
-	clipNote_->setText(QString());
 	updateAccountUi();
 	updateSceneLayoutSyncNote();
 	updateHeaderBadge();
@@ -2021,7 +2176,9 @@ void Dock::handleAuthRejected()
 	restreamView_.reset();
 	activeRecording_.reset();
 	titleEdited_ = false;
+	++connectSeq_;
 	connecting_ = false;
+	switching_ = false;
 	linkingRestream_ = false;
 	savingTitle_ = false;
 	clipping_ = false;
@@ -2032,7 +2189,7 @@ void Dock::handleAuthRejected()
 	updateHeaderBadge();
 }
 
-void Dock::disconnectAccount()
+void Dock::logOut()
 {
 	if (shuttingDown_ || linkingRestream_)
 		return;
@@ -2041,6 +2198,14 @@ void Dock::disconnectAccount()
 		return;
 	}
 	resetAccountSession(QString());
+}
+
+/** A newer view of the account in use. Only the card's own read says the name, so the others keep the last one. */
+void Dock::takeView(RestreamView view)
+{
+	if (view.accountName.empty() && restreamView_)
+		view.accountName = restreamView_->accountName;
+	restreamView_ = std::move(view);
 }
 
 void Dock::syncCloud()
@@ -2077,7 +2242,7 @@ void Dock::syncCloud()
 				}
 				if (resp.status == 200) {
 					if (auto view = parseRestreamView(resp.body)) {
-						self->restreamView_ = std::move(*view);
+						self->takeView(std::move(*view));
 						self->updateRestreamUi();
 						self->updateHeaderBadge();
 						self->updatePollInterval();
@@ -2085,7 +2250,7 @@ void Dock::syncCloud()
 				} else if (resp.status == 404) {
 					RestreamView locked;
 					locked.locked = true;
-					self->restreamView_ = locked;
+					self->takeView(std::move(locked));
 					self->updateRestreamUi();
 					self->updateHeaderBadge();
 					self->updatePollInterval();
@@ -2214,7 +2379,7 @@ void Dock::linkRestream()
 
 	// Otherwise ask StormClip for an ingest key and configure OBS's StormClip profile in one step.
 	linkingRestream_ = true;
-	disconnectBtn_->setEnabled(false);
+	updateSwitchButtons();
 	accountNote_->setText(QString());
 	onServerSelectionChanged();
 
@@ -2271,7 +2436,7 @@ void Dock::linkRestream()
 					return;
 				}
 				self->linkingRestream_ = false;
-				self->disconnectBtn_->setEnabled(true);
+				self->updateSwitchButtons();
 				if (!resp.error.empty()) {
 					self->accountNote_->setText(
 						tr_("Dock.NetworkFailed").arg(QString::fromStdString(resp.error)));
@@ -2290,7 +2455,7 @@ void Dock::linkRestream()
 						return;
 					}
 					++self->restreamSeq_;
-					self->restreamView_ = parsed->view;
+					self->takeView(std::move(parsed->view));
 					const ServiceOutcome out = applyRestreamService(serverUrl, parsed->streamKey);
 					if (out == ServiceOutcome::Applied) {
 						if (self->pendingRestreamLink_.has_value()) {
@@ -2367,7 +2532,7 @@ void Dock::saveStreamTitle()
 					auto view = parseRestreamView(resp.body);
 					if (view && view->locked) {
 						++self->restreamSeq_;
-						self->restreamView_ = std::move(*view);
+						self->takeView(std::move(*view));
 						self->accountNote_->setText(QString());
 						self->updateRestreamUi();
 						self->updateHeaderBadge();
@@ -2375,7 +2540,7 @@ void Dock::saveStreamTitle()
 						if (self->titleInput_->text().trimmed().toStdString() == sentTitle)
 							self->titleEdited_ = false;
 						++self->restreamSeq_;
-						self->restreamView_ = std::move(*view);
+						self->takeView(std::move(*view));
 						self->accountNote_->setText(QString::fromStdString(
 							summarizeTitleSync(*self->restreamView_)));
 						self->updateRestreamUi();

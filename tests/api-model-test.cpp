@@ -380,6 +380,32 @@ void testTitleSyncParsingAndSummary()
 
 } // namespace
 
+void testAccountNameAndStreamRoute()
+{
+	using stormclip::StreamRoute;
+	using stormclip::streamRoute;
+
+	auto open = stormclip::parseRestreamView(
+		R"({"account": {"name": " ann_tv "}, "server": "rtmp://ny.test/live", "key": {"id": "rs_ann"}})");
+	check(open && open->accountName == "ann_tv", "reads the account's name");
+	auto locked = stormclip::parseRestreamView(R"({"locked": true, "account": {"name": "ann_tv"}})");
+	check(locked && locked->locked && locked->accountName == "ann_tv", "reads the name beside locked");
+	for (const char *json : {R"({"server": "rtmp://ny.test/live"})", R"({"locked": true})", R"({"account": null})",
+				 R"({"account": {"name": 7}})", R"({"account": "ann"})"}) {
+		auto view = stormclip::parseRestreamView(json);
+		check(view && view->accountName.empty(), "no name when the server sends none it can show");
+	}
+
+	check(open && streamRoute("rs_ann", true, *open) == StreamRoute::Restream, "this account's key");
+	check(open && streamRoute("rs_bob", true, *open) == StreamRoute::OtherKey, "another account's key");
+	check(open && streamRoute("", true, *open) == StreamRoute::Elsewhere, "a platform's own key");
+	check(open && streamRoute("", false, *open) == StreamRoute::NotSet, "no key in OBS");
+	check(locked && streamRoute("rs_bob", true, *locked) == StreamRoute::Unknown, "no Restream to compare with");
+	// An account that never made a key: any Restream key in OBS is someone else's.
+	stormclip::RestreamView fresh;
+	check(streamRoute("rs_bob", true, fresh) == StreamRoute::OtherKey, "a key before this account has one");
+}
+
 int main()
 {
 	testParseRestreamView();
@@ -388,6 +414,7 @@ int main()
 	testServiceMatchingAndValidation();
 	testBodiesApiKeyAndRedaction();
 	testTitleSyncParsingAndSummary();
+	testAccountNameAndStreamRoute();
 	if (failed > 0) {
 		std::cerr << failed << " check(s) failed\n";
 		return EXIT_FAILURE;

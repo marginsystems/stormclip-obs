@@ -435,6 +435,11 @@ std::string trim(const std::string &s)
 RestreamView readRestreamObject(const JsonValue &root)
 {
 	RestreamView view;
+	// Said for an account without Restream too, so it is read before the rest is left out.
+	if (const auto *account = root.field("account"); account && account->isObject()) {
+		if (const auto *name = account->field("name"))
+			view.accountName = trim(name->asString());
+	}
 	if (const auto *locked = root.field("locked"); locked && locked->asBool()) {
 		view.locked = true;
 		return view;
@@ -935,6 +940,15 @@ bool matchesRestreamService(const std::string &serviceType, const std::string &o
 	if (view.keyId.empty() || obsKeyId.empty() || obsKeyId != view.keyId)
 		return false;
 	return !matchingServerName(obsServerUrl, view).empty();
+}
+
+StreamRoute streamRoute(const std::string &obsKeyId, bool obsHasKey, const RestreamView &view)
+{
+	if (view.locked)
+		return StreamRoute::Unknown;
+	if (!obsKeyId.empty())
+		return obsKeyId == view.keyId ? StreamRoute::Restream : StreamRoute::OtherKey;
+	return obsHasKey ? StreamRoute::Elsewhere : StreamRoute::NotSet;
 }
 
 std::string summarizeTitleSync(const RestreamView &view)

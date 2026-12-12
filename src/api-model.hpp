@@ -57,6 +57,8 @@ struct RestreamTarget {
 
 struct RestreamView {
 	bool locked = false;
+	/** What to call this account in the dock: a channel's name or the account's. Empty when the server does not say. */
+	std::string accountName;
 	std::string server;
 	std::vector<ServerChoice> servers;
 	std::string keyId;
@@ -139,6 +141,17 @@ std::string matchingServerName(const std::string &obsServerUrl, const RestreamVi
  */
 bool matchesRestreamService(const std::string &serviceType, const std::string &obsServerUrl,
 			    const std::string &obsKeyId, const RestreamView &view);
+
+/** Where OBS's current stream settings send the stream, against the account the dock is connected to. */
+enum class StreamRoute {
+	Restream,  // through this account's Restream key
+	OtherKey,  // a Restream key that is not this account's: another account's, or one that was replaced
+	Elsewhere, // straight to a platform or another server
+	NotSet,    // no stream key in OBS yet
+	Unknown,   // this account has no Restream to compare with
+};
+
+StreamRoute streamRoute(const std::string &obsKeyId, bool obsHasKey, const RestreamView &view);
 
 /** Summarize per-destination title sync results from a RestreamView returned by PUT /v1/restream/title. */
 std::string summarizeTitleSync(const RestreamView &view);

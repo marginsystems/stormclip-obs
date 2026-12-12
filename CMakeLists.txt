@@ -67,11 +67,14 @@ target_sources(
     src/plugin-main.cpp
     src/preset.cpp
     src/preset.hpp
+    src/reveal-box.cpp
+    src/reveal-box.hpp
     src/scene-layout.cpp
     src/scene-layout.hpp
     src/secrets.hpp
     src/setup.cpp
     src/setup.hpp
+    src/spring.hpp
     src/swap-label.cpp
     src/swap-label.hpp
 )

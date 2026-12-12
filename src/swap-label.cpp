@@ -18,6 +18,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "swap-label.hpp"
 
+#include "spring.hpp"
+
 #include <QEasingCurve>
 #include <QGraphicsOpacityEffect>
 #include <QResizeEvent>
@@ -29,22 +31,8 @@ namespace stormclip {
 
 namespace {
 
-const int kDurationMs = 420;
 /** How far the words travel while they swap, in pixels. */
 const int kTravel = 6;
-
-/** A spring that is let go at 0 and comes to rest at 1: quick off the mark, a small overshoot, then still. */
-qreal spring(qreal t)
-{
-	if (t >= 1.0)
-		return 1.0;
-	const qreal damping = 7.0;
-	const qreal frequency = 9.0;
-	const qreal value = 1.0 - std::exp(-damping * t) * std::cos(frequency * t);
-	// The spring has not quite stopped at the end of its time: ease the last of it out so the end is exact.
-	const qreal rest = 1.0 - std::exp(-damping) * std::cos(frequency);
-	return value + (1.0 - rest) * t;
-}
 
 void setOpacity(QLabel *label, qreal opacity)
 {
@@ -61,9 +49,9 @@ SwapLabel::SwapLabel(QWidget *parent) : QWidget(parent)
 	setFixedHeight(0);
 
 	QEasingCurve curve;
-	curve.setCustomType(spring);
+	curve.setCustomType(dockSpring);
 	motion_ = new QVariantAnimation(this);
-	motion_->setDuration(kDurationMs);
+	motion_->setDuration(kSpringMs);
 	motion_->setStartValue(0.0);
 	motion_->setEndValue(1.0);
 	motion_->setEasingCurve(curve);
@@ -79,15 +67,31 @@ void SwapLabel::setSecondary(bool secondary)
 		shown_->setEnabled(!secondary_);
 }
 
+void SwapLabel::setSingleLine(bool singleLine)
+{
+	singleLine_ = singleLine;
+}
+
+/** The words as they fit: all of them on as many lines as they take, or one line with an ellipsis. */
+QString SwapLabel::fitted(const QLabel *label, const QString &text) const
+{
+	if (!singleLine_ || width() <= 0)
+		return text;
+	return label->fontMetrics().elidedText(text, Qt::ElideRight, width());
+}
+
 QLabel *SwapLabel::makeLabel(const QString &text)
 {
 	auto *label = new QLabel(text, this);
-	label->setWordWrap(true);
+	label->setWordWrap(!singleLine_);
 	label->setTextFormat(Qt::PlainText);
 	// OBS's themes draw a disabled label in their own dimmer text colour.
 	label->setEnabled(!secondary_);
 	label->setGraphicsEffect(new QGraphicsOpacityEffect(label));
 	setOpacity(label, 1.0);
+	// The dock's style can set this label's font, which decides where the line is cut.
+	label->ensurePolished();
+	label->setText(fitted(label, text));
 	label->setGeometry(0, 0, width(), heightFor(label));
 	label->show();
 	return label;
@@ -106,6 +110,7 @@ void SwapLabel::setText(const QString &text)
 	if (text == text_)
 		return;
 	const bool hadText = !text_.isEmpty();
+	leavingText_ = text_;
 	text_ = text;
 
 	// A line set before the dock was ever shown has nothing to move from.
@@ -162,10 +167,14 @@ void SwapLabel::resizeEvent(QResizeEvent *event)
 	if (event->size().width() == event->oldSize().width())
 		return;
 	// The dock was made wider or narrower: the words wrap again, and that is the person's own drag.
-	if (leaving_)
+	if (leaving_) {
+		leaving_->setText(fitted(leaving_, leavingText_));
 		leaving_->resize(width(), heightFor(leaving_));
-	if (shown_)
+	}
+	if (shown_) {
+		shown_->setText(fitted(shown_, text_));
 		shown_->resize(width(), heightFor(shown_));
+	}
 	if (motion_->state() == QAbstractAnimation::Running)
 		toHeight_ = heightFor(shown_);
 	else

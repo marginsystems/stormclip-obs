@@ -39,11 +39,14 @@ public:
 	QString text() const { return text_; }
 	/** Dimmer words, for a line that explains another. */
 	void setSecondary(bool secondary);
+	/** One line, cut with an ellipsis when it does not fit: for a name. Set it before the first words. */
+	void setSingleLine(bool singleLine);
 
 protected:
 	void resizeEvent(QResizeEvent *event) override;
 
 private:
+	QString fitted(const QLabel *label, const QString &text) const;
 	QLabel *makeLabel(const QString &text);
 	int heightFor(const QLabel *label) const;
 	void frame(qreal progress);
@@ -51,8 +54,10 @@ private:
 
 	QString text_;
 	bool secondary_ = false;
+	bool singleLine_ = false;
 	QLabel *shown_ = nullptr;
 	QPointer<QLabel> leaving_;
+	QString leavingText_;
 	QVariantAnimation *motion_ = nullptr;
 	int fromHeight_ = 0;
 	int toHeight_ = 0;
