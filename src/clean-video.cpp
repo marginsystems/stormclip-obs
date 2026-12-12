@@ -230,6 +230,19 @@ bool shouldAttachCleanFacecamTrack(bool enabled, bool onStormClipProfile, const 
 	return enabled && onStormClipProfile && !restreamKeyId.empty() && !camSourceName.empty();
 }
 
+CleanVideoBitratePlan streamVideoBitratePlan(bool enabled, bool onStormClipProfile, const std::string &restreamKeyId,
+					     const std::string &visibleCamSourceName)
+{
+	return cleanVideoBitratePlan(
+		shouldAttachCleanFacecamTrack(enabled, onStormClipProfile, restreamKeyId, visibleCamSourceName));
+}
+
+bool shouldDetachStaleCleanVideoTrack(bool attached, bool streamingStarting, bool frontendStreamingActive,
+				      bool outputActive)
+{
+	return attached && !streamingStarting && !frontendStreamingActive && !outputActive;
+}
+
 bool parseCleanVideoConfig(const std::string &json)
 {
 	size_t pos = 0;

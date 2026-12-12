@@ -155,7 +155,7 @@ RoleOverrides loadSceneRoleOverrides();
 /** Persist per-source video role overrides to `scene-roles.json` in OBS module config. */
 bool saveSceneRoleOverrides(const RoleOverrides &overrides);
 
-/** Active stream preset: 4800 kbps main when Clean Facecam Layer is enabled, 6000 kbps otherwise. */
+/** Active stream preset: 6000 kbps CBR baseline (split to 4800+1200 dynamically only when Track 1 attaches). */
 Preset activePreset();
 
 /** Load persisted Clean Facecam Layer toggle (`clean-video.json`). */
@@ -165,13 +165,11 @@ bool loadCleanVideoEnabled();
 bool saveCleanVideoEnabled(bool enabled);
 
 /**
- * Enable or disable the Clean Facecam Layer (720p Track 1 @ 1200 kbps) and adjust the StormClip
- * profile's main Track 0 bitrate between 4800 and 6000 kbps so total upload stays at 6000 kbps.
+ * Enable or disable the Clean Facecam Layer (720p Track 1 @ 1200 kbps).
+ * Keeps the StormClip profile baseline at 6000 kbps so non-Restream and no-facecam streams keep full
+ * bitrate while Restream streams with a visible facecam split 4800 main + 1200 facecam dynamically.
  * Never modifies any profile other than StormClip.
  */
 Applied setCleanVideoEnabled(bool enable);
-
-/** Find a fallback facecam video source across the scene collection when the active scene has none. */
-std::string findFallbackFacecamSourceName(const RoleOverrides &overrides);
 
 } // namespace stormclip

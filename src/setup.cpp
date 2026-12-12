@@ -934,9 +934,7 @@ bool saveCleanVideoEnabled(bool enabled)
 
 Preset activePreset()
 {
-	Preset preset;
-	preset.videoKbps = cleanVideoBitratePlan(loadCleanVideoEnabled()).mainKbps;
-	return preset;
+	return Preset{};
 }
 
 Applied setCleanVideoEnabled(bool enable)
@@ -949,6 +947,13 @@ Applied setCleanVideoEnabled(bool enable)
 	const bool previous = loadCleanVideoEnabled();
 	if (!saveCleanVideoEnabled(enable)) {
 		result.outcome = Outcome::Failed;
+		return result;
+	}
+	const Current cur = readCurrent();
+	const bool needsProfileApply = enable ? (cur.profile != kProfileName || !cur.matches)
+					      : (cur.profile == kProfileName && !cur.matches);
+	if (!needsProfileApply) {
+		result.outcome = Outcome::Applied;
 		return result;
 	}
 	result = applyPreset();
@@ -965,52 +970,6 @@ Applied setCleanVideoEnabled(bool enable)
 		break;
 	}
 	return result;
-}
-
-std::string findFallbackFacecamSourceName(const RoleOverrides &overrides)
-{
-	struct SearchCtx {
-		const RoleOverrides *overrides = nullptr;
-		std::string explicitCam;
-		std::string autoCam;
-	} ctx;
-	ctx.overrides = &overrides;
-
-	obs_enum_sources(
-		[](void *param, obs_source_t *src) -> bool {
-			auto *c = static_cast<SearchCtx *>(param);
-			if (!src || obs_source_removed(src))
-				return true;
-			if (obs_source_get_type(src) == OBS_SOURCE_TYPE_SCENE || obs_source_is_group(src))
-				return true;
-			if ((obs_source_get_output_flags(src) & OBS_SOURCE_VIDEO) == 0)
-				return true;
-			const char *nameRaw = obs_source_get_name(src);
-			const char *idRaw = obs_source_get_id(src);
-			if (!nameRaw || !*nameRaw)
-				return true;
-			const std::string name = nameRaw;
-			const std::string id = idRaw ? idRaw : "";
-			VideoSourceRole overrideRole = VideoSourceRole::Auto;
-			const auto it = c->overrides->find(name);
-			if (it != c->overrides->end())
-				overrideRole = it->second;
-			if (overrideRole == VideoSourceRole::Cam) {
-				if (c->explicitCam.empty())
-					c->explicitCam = name;
-				return true;
-			}
-			if (overrideRole == VideoSourceRole::Auto && c->autoCam.empty()) {
-				const RectF sampleCorner{0.7, 0.65, 0.25, 0.3};
-				if (classifyVideoRole(id, name, sampleCorner, VideoSourceRole::Auto) ==
-				    VideoSourceRole::Cam)
-					c->autoCam = name;
-			}
-			return true;
-		},
-		&ctx);
-
-	return !ctx.explicitCam.empty() ? ctx.explicitCam : ctx.autoCam;
 }
 
 } // namespace stormclip

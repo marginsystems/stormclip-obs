@@ -57,6 +57,22 @@ std::string pickCleanFacecamSourceName(const ResolvedSceneLayout &layout);
 bool shouldAttachCleanFacecamTrack(bool enabled, bool onStormClipProfile, const std::string &restreamKeyId,
 				   const std::string &camSourceName);
 
+/**
+ * Compute the exact Track 0 and Track 1 bitrates for a stream start: splits 4800 + 1200 kbps only
+ * when Track 1 will actually attach on the StormClip profile; keeps full 6000 kbps on Track 0 for
+ * non-Restream destinations (e.g. direct Kick), no-facecam scenes (`mode: "fit"`), or disabled toggle.
+ */
+CleanVideoBitratePlan streamVideoBitratePlan(bool enabled, bool onStormClipProfile, const std::string &restreamKeyId,
+					     const std::string &visibleCamSourceName);
+
+/**
+ * True only when Dock::refresh() may safely clean up an attached Track 1 controller.
+ * Must stay false while a stream start is in flight (WAN RTMP connect takes 0.5-2s before OBS
+ * marks the output active), and while streaming or the bound output is active.
+ */
+bool shouldDetachStaleCleanVideoTrack(bool attached, bool streamingStarting, bool frontendStreamingActive,
+				      bool outputActive);
+
 /** Parse `clean-video.json` (`{"enabled":true|false}`). Returns false on empty or malformed input. */
 bool parseCleanVideoConfig(const std::string &json);
 

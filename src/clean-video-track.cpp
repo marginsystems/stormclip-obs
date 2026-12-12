@@ -61,12 +61,24 @@ CleanVideoTrackController::~CleanVideoTrackController()
 	detach();
 }
 
+void CleanVideoTrackController::onOutputStartingSignal(void *data, calldata_t *)
+{
+	auto *self = static_cast<CleanVideoTrackController *>(data);
+	if (self)
+		self->outputStarting_.store(true, std::memory_order_release);
+}
+
 bool CleanVideoTrackController::outputActive() const
 {
 	if (!weakOutput_)
 		return false;
 	OBSOutputAutoRelease out = obs_weak_output_get_output(weakOutput_);
 	return out && obs_output_active(out);
+}
+
+bool CleanVideoTrackController::outputStartConfirmed() const
+{
+	return outputStarting_.load(std::memory_order_acquire) || outputActive();
 }
 
 bool CleanVideoTrackController::attachToStreamingOutput(obs_output_t *output, const std::string &camSourceName,
@@ -165,6 +177,11 @@ bool CleanVideoTrackController::attachToStreamingOutput(obs_output_t *output, co
 	}
 
 	weakOutput_ = obs_output_get_weak_output(output);
+	outputStarting_.store(false, std::memory_order_release);
+	if (signal_handler_t *sh = obs_output_get_signal_handler(output)) {
+		signal_handler_connect(sh, "starting", onOutputStartingSignal, this);
+		startingSignalConnected_ = true;
+	}
 	activeSourceName_ = camSourceName;
 	attached_ = true;
 	obs_log(LOG_INFO, "clean facecam layer attached on Track 1 (%dx%d @ %d kbps via %s, source '%s')",
@@ -204,6 +221,12 @@ void CleanVideoTrackController::detach()
 			obs_log(LOG_WARNING, "clean facecam track detach skipped: encoder is still active");
 			return;
 		}
+		if (startingSignalConnected_ && out) {
+			if (signal_handler_t *sh = obs_output_get_signal_handler(out))
+				signal_handler_disconnect(sh, "starting", onOutputStartingSignal, this);
+		}
+		startingSignalConnected_ = false;
+		outputStarting_.store(false, std::memory_order_release);
 		if (out && obs_output_get_video_encoder2(out, 1) == encoder_)
 			obs_output_set_video_encoder2(out, nullptr, 1);
 		obs_weak_output_release(weakOutput_);
@@ -230,6 +253,25 @@ void CleanVideoTrackController::detach()
 	}
 	activeSourceName_.clear();
 	attached_ = false;
+}
+
+bool CleanVideoTrackController::applyMainEncoderBitrate(obs_output_t *output, int targetKbps)
+{
+	if (!output || targetKbps <= 0)
+		return false;
+	obs_encoder_t *mainEnc = obs_output_get_video_encoder(output);
+	if (!mainEnc || obs_encoder_active(mainEnc))
+		return false;
+	OBSDataAutoRelease settings = obs_encoder_get_settings(mainEnc);
+	if (!settings)
+		return false;
+	const int currentKbps = static_cast<int>(obs_data_get_int(settings, "bitrate"));
+	if (currentKbps != targetKbps) {
+		obs_data_set_int(settings, "bitrate", targetKbps);
+		obs_encoder_update(mainEnc, settings);
+		obs_log(LOG_INFO, "main video encoder bitrate set to %d kbps (was %d kbps)", targetKbps, currentKbps);
+	}
+	return true;
 }
 
 } // namespace stormclip

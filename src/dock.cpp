@@ -910,6 +910,7 @@ void Dock::prepareShutdown()
 		}
 	}
 	shuttingDown_ = true;
+	streamingStarting_ = false;
 	cleanVideoTrack_.detach();
 	alive_->store(false);
 	if (pollTimer_)
@@ -971,8 +972,9 @@ void Dock::refresh()
 			accountNote_->setText(tr_("Dock.RestreamFailed"));
 		}
 	}
-	if (cleanVideoTrack_.attached() && !obs_frontend_streaming_active() && !cleanVideoTrack_.outputActive())
-		cleanVideoTrack_.detach();
+	if (shouldDetachStaleCleanVideoTrack(cleanVideoTrack_.attached(), streamingStarting_,
+					     obs_frontend_streaming_active(), cleanVideoTrack_.outputActive()))
+		detachCleanVideoTrack();
 	const Preset preset = activePreset();
 	const Current current = readCurrent();
 	if (!lastProfile_.empty() && current.profile != lastProfile_) {
@@ -1058,24 +1060,82 @@ void Dock::onStreamingStarting()
 {
 	if (shuttingDown_ || isSelfTestArmed())
 		return;
+	if (!roleOverridesLoaded_) {
+		roleOverrides_ = loadSceneRoleOverrides();
+		roleOverridesLoaded_ = true;
+	}
 	cleanVideoEnabled_ = loadCleanVideoEnabled();
 	currentLayout_ = readCurrentSceneLayout(roleOverrides_);
 	const Current current = readCurrent();
 	const CurrentService svc = readCurrentService();
-	std::string camSource = pickCleanFacecamSourceName(currentLayout_);
-	if (camSource.empty())
-		camSource = findFallbackFacecamSourceName(roleOverrides_);
-	if (shouldAttachCleanFacecamTrack(cleanVideoEnabled_, current.profile == kProfileName, svc.keyId, camSource)) {
-		OBSOutputAutoRelease out = obs_frontend_get_streaming_output();
-		cleanVideoTrack_.attachToStreamingOutput(out, camSource, current.encoder);
-	} else {
-		cleanVideoTrack_.detach();
+	const bool onStormClip = current.profile == kProfileName;
+	const std::string camSource = pickCleanFacecamSourceName(currentLayout_);
+	OBSOutputAutoRelease out = obs_frontend_get_streaming_output();
+	const CleanVideoBitratePlan plan =
+		streamVideoBitratePlan(cleanVideoEnabled_, onStormClip, svc.keyId, camSource);
+
+	if (plan.facecamKbps > 0) {
+		if (cleanVideoTrack_.attachToStreamingOutput(out, camSource, current.encoder)) {
+			streamingStarting_ = true;
+			const uint64_t startSeq = ++streamStartSeq_;
+			if (CleanVideoTrackController::applyMainEncoderBitrate(out, plan.mainKbps))
+				mainBitrateAdjusted_ = true;
+			// Runs on the next UI tick after OBSBasic::StartStreaming() calls obs_output_start().
+			// If start succeeded, libobs already emitted "starting" or activated the output synchronously
+			// (and will emit STREAMING_STARTED or STREAMING_STOPPED later). If neither happened,
+			// StartStreaming() failed synchronously without STREAMING_STOPPED, so detach right away.
+			auto alive = alive_;
+			QMetaObject::invokeMethod(
+				this,
+				[this, alive, startSeq]() {
+					if (!alive->load() || shuttingDown_ || startSeq != streamStartSeq_)
+						return;
+					if (streamingStarting_ && !cleanVideoTrack_.outputStartConfirmed() &&
+					    !obs_frontend_streaming_active()) {
+						detachCleanVideoTrack();
+						updateCleanVideoUi();
+					}
+				},
+				Qt::QueuedConnection);
+			return;
+		}
 	}
+
+	streamingStarting_ = false;
+	++streamStartSeq_;
+	cleanVideoTrack_.detach();
+	if (onStormClip && (cleanVideoEnabled_ || mainBitrateAdjusted_)) {
+		if (CleanVideoTrackController::applyMainEncoderBitrate(out, kTotalVideoBudgetKbps))
+			mainBitrateAdjusted_ = false;
+		if (cleanVideoEnabled_) {
+			if (svc.keyId.empty()) {
+				obs_log(LOG_INFO,
+					"clean facecam layer skipped: non-Restream service (keeping %d kbps on main track)",
+					kTotalVideoBudgetKbps);
+			} else if (camSource.empty()) {
+				obs_log(LOG_INFO,
+					"clean facecam layer skipped: active scene '%s' has no visible facecam "
+					"(keeping %d kbps on main track)",
+					currentLayout_.scene.c_str(), kTotalVideoBudgetKbps);
+			}
+		}
+	}
+}
+
+void Dock::onStreamingStarted()
+{
+	streamingStarting_ = false;
 }
 
 void Dock::detachCleanVideoTrack()
 {
+	streamingStarting_ = false;
 	cleanVideoTrack_.detach();
+	if (mainBitrateAdjusted_ && !shuttingDown_ && readCurrent().profile == kProfileName) {
+		OBSOutputAutoRelease out = obs_frontend_get_streaming_output();
+		if (CleanVideoTrackController::applyMainEncoderBitrate(out, kTotalVideoBudgetKbps))
+			mainBitrateAdjusted_ = false;
+	}
 }
 
 void Dock::syncCleanVideoSource()
@@ -1109,7 +1169,7 @@ void Dock::updateCleanVideoUi()
 		return;
 	}
 
-	if (cleanVideoTrack_.attached() && obs_frontend_streaming_active()) {
+	if (cleanVideoTrack_.attached() && (streamingStarting_ || obs_frontend_streaming_active())) {
 		cleanVideoStatus_->setText(tr_("Dock.CleanVideoLive")
 						   .arg(QString::fromStdString(cleanVideoTrack_.activeSourceName()))
 						   .arg(kCleanFacecamHeight)
@@ -1127,9 +1187,7 @@ void Dock::updateCleanVideoUi()
 		return;
 	}
 
-	std::string camSource = pickCleanFacecamSourceName(currentLayout_);
-	if (camSource.empty())
-		camSource = findFallbackFacecamSourceName(roleOverrides_);
+	const std::string camSource = pickCleanFacecamSourceName(currentLayout_);
 	if (camSource.empty()) {
 		cleanVideoStatus_->setText(tr_("Dock.CleanVideoNoCamHint"));
 		return;
@@ -1704,6 +1762,7 @@ void Dock::loadAccount()
 		return;
 	}
 	roleOverrides_ = loadSceneRoleOverrides();
+	roleOverridesLoaded_ = true;
 	apiKey_ = loadApiKey();
 	updateAccountUi();
 	updateSceneLayoutUi();

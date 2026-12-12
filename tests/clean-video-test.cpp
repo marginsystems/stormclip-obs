@@ -85,6 +85,36 @@ void testAttachPreconditions()
 	      "blocks attach without StormClip Restream key (never sends Track 1 to raw Twitch/Kick/YouTube)");
 	check(!stormclip::shouldAttachCleanFacecamTrack(true, true, "rs_AbCdEf123456", ""),
 	      "blocks attach without a facecam source");
+
+	const auto activeRestream = stormclip::streamVideoBitratePlan(true, true, "rs_AbCdEf123456", "Facecam");
+	check(activeRestream.mainKbps == 4800 && activeRestream.facecamKbps == 1200,
+	      "splits 4800 + 1200 kbps when Restream + visible facecam will attach Track 1");
+
+	const auto directKick = stormclip::streamVideoBitratePlan(true, true, "", "Facecam");
+	check(directKick.mainKbps == 6000 && directKick.facecamKbps == 0,
+	      "keeps full 6000 kbps on main track when streaming to a non-Restream service like direct Kick");
+
+	const auto fitSceneNoCam = stormclip::streamVideoBitratePlan(true, true, "rs_AbCdEf123456", "");
+	check(fitSceneNoCam.mainKbps == 6000 && fitSceneNoCam.facecamKbps == 0,
+	      "keeps full 6000 kbps and skips Track 1 when the active scene has no visible facecam");
+
+	const auto disabled = stormclip::streamVideoBitratePlan(false, true, "rs_AbCdEf123456", "Facecam");
+	check(disabled.mainKbps == 6000 && disabled.facecamKbps == 0,
+	      "keeps full 6000 kbps when Clean Facecam Layer is disabled");
+}
+
+void testStaleTrackDetachGuard()
+{
+	check(!stormclip::shouldDetachStaleCleanVideoTrack(true, true, false, false),
+	      "does NOT detach Track 1 while RTMP connect is in flight (STREAMING_STARTING -> STREAMING_STARTED)");
+	check(!stormclip::shouldDetachStaleCleanVideoTrack(true, false, true, false),
+	      "does NOT detach Track 1 while OBS frontend reports streaming active");
+	check(!stormclip::shouldDetachStaleCleanVideoTrack(true, false, false, true),
+	      "does NOT detach Track 1 while the bound OBS output is active");
+	check(!stormclip::shouldDetachStaleCleanVideoTrack(false, false, false, false),
+	      "does nothing when Track 1 is not attached");
+	check(stormclip::shouldDetachStaleCleanVideoTrack(true, false, false, false),
+	      "detaches stale Track 1 once startup finished and both frontend and output are inactive");
 }
 
 void testConfigRoundTrip()
@@ -131,6 +161,7 @@ int main()
 	testBitratePlan();
 	testPickCleanFacecamSource();
 	testAttachPreconditions();
+	testStaleTrackDetachGuard();
 	testConfigRoundTrip();
 	if (failed > 0) {
 		std::cerr << failed << " check(s) failed\n";

@@ -318,9 +318,11 @@ void onFrontendEvent(enum obs_frontend_event event, void *)
 	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED:
 	case OBS_FRONTEND_EVENT_VIRTUALCAM_STARTED:
 	case OBS_FRONTEND_EVENT_VIRTUALCAM_STOPPED:
-		// Attach Track 1 synchronously before OBS starts the streaming output, and detach on stop.
+		// Attach Track 1 synchronously before OBS starts the streaming output, clear startup guard on start, and detach on stop.
 		if (event == OBS_FRONTEND_EVENT_STREAMING_STARTING && dock)
 			dock->onStreamingStarting();
+		if (event == OBS_FRONTEND_EVENT_STREAMING_STARTED && dock)
+			dock->onStreamingStarted();
 		if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPED && dock)
 			dock->detachCleanVideoTrack();
 		// After OBS has finished what it is doing: some of these arrive in the middle of a profile switch.

@@ -63,6 +63,8 @@ public:
 	void prepareShutdown();
 	/** Synchronously attach Track 1 clean facecam before OBS starts its streaming output. */
 	void onStreamingStarting();
+	/** Synchronously clear the startup guard once OBS's streaming output is active. */
+	void onStreamingStarted();
 	/** Synchronously detach Track 1 clean facecam once streaming stops or scene collection cleans up. */
 	void detachCleanVideoTrack();
 	/** Synchronously update Track 1 clean facecam source when the active scene changes. */
@@ -210,6 +212,12 @@ private:
 	CleanVideoTrackController cleanVideoTrack_;
 	bool cleanVideoEnabled_ = false;
 	bool cleanVideoPendingRestart_ = false;
+	/** True between STREAMING_STARTING and STREAMING_STARTED/STOPPED so refresh() does not detach during RTMP connect. */
+	bool streamingStarting_ = false;
+	/** True after this plugin lowered Track 0 encoder bitrate to 4800 kbps for an active Track 1 stream. */
+	bool mainBitrateAdjusted_ = false;
+	bool roleOverridesLoaded_ = false;
+	uint64_t streamStartSeq_ = 0;
 	QPointer<QTimer> layoutDebounceTimer_;
 	RoleOverrides roleOverrides_;
 	ResolvedSceneLayout currentLayout_;

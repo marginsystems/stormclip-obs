@@ -26,6 +26,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <obs.h>
 
+#include <atomic>
 #include <string>
 
 namespace stormclip {
@@ -56,6 +57,9 @@ public:
 	/** True when Track 1's bound OBS output is currently active. */
 	bool outputActive() const;
 
+	/** True once libobs confirmed the bound output started connecting ("starting" signal) or became active. */
+	bool outputStartConfirmed() const;
+
 	/** Name of the OBS facecam source currently feeding Track 1, or empty when detached. */
 	const std::string &activeSourceName() const { return activeSourceName_; }
 
@@ -65,7 +69,15 @@ public:
 	 */
 	void detach();
 
+	/**
+	 * Update `output`'s primary Track 0 video encoder bitrate before OBS initializes it.
+	 * No-op when `output` or its encoder is missing or already active.
+	 */
+	static bool applyMainEncoderBitrate(obs_output_t *output, int targetKbps);
+
 private:
+	static void onOutputStartingSignal(void *data, calldata_t *cd);
+
 	obs_view_t *view_ = nullptr;
 	obs_scene_t *scene_ = nullptr;
 	obs_sceneitem_t *item_ = nullptr;
@@ -73,6 +85,8 @@ private:
 	obs_weak_output_t *weakOutput_ = nullptr;
 	std::string activeSourceName_;
 	bool attached_ = false;
+	bool startingSignalConnected_ = false;
+	std::atomic<bool> outputStarting_{false};
 };
 
 } // namespace stormclip
