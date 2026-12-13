@@ -22,6 +22,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include "reveal-box.hpp"
 #include "secrets.hpp"
 #include "setup.hpp"
+#include "sign-in.hpp"
 #include "swap-label.hpp"
 
 #include <obs-frontend-api.h>
@@ -45,6 +46,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <initializer_list>
 #include <memory>
 #include <utility>
 
@@ -54,6 +56,8 @@ namespace {
 
 const char *const kDefaultApiBase = "https://stormclip.live";
 const char *const kDashboard = "https://stormclip.live/dashboard";
+/** Where a sign-in is approved: the site people are signed in to. Ours to say, so no answer can send a browser elsewhere. */
+const char *const kSignInPage = "https://clipswarm.ai/connect";
 const char *const kSelfTestSentinel = ".stormclip-selftest";
 /** The cards scroll up and down only, so the dock is never narrower than they are: nothing is cut off at the edge. */
 class CardScroll : public QScrollArea {
@@ -228,6 +232,12 @@ bool ensureStormClipProfileActive()
 }
 
 /** Why a key could not be tried or was not taken, in words for the dock. */
+/** In the code's place until the server has given one. */
+QString noCodeYet()
+{
+	return QStringLiteral("\u00B7\u00B7\u00B7-\u00B7\u00B7\u00B7");
+}
+
 QString connectErrorText(const HttpResponse &resp)
 {
 	if (!resp.error.empty()) {
@@ -239,6 +249,19 @@ QString connectErrorText(const HttpResponse &resp)
 	const std::string said = parseErrorMessage(resp.body);
 	return said.empty() ? tr_("Dock.NetworkFailed").arg(QString("HTTP %1").arg(resp.status))
 			    : QString::fromStdString(said);
+}
+
+/** Why the browser sign-in could not go on. There is no key yet, so nothing is said about one. */
+QString signInErrorText(const HttpResponse &resp)
+{
+	if (!resp.error.empty())
+		return connectErrorText(resp);
+	const std::string said = parseErrorMessage(resp.body);
+	if (!said.empty())
+		return QString::fromStdString(said);
+	return tr_("Dock.NetworkFailed")
+		.arg(resp.status == 200 || resp.status == 201 ? QStringLiteral("bad response")
+							      : QStringLiteral("HTTP %1").arg(resp.status));
 }
 
 struct ScopeReset {
@@ -395,40 +418,80 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	accountBox_->contentLayout()->addLayout(accountRow);
 	accountLayout->addWidget(accountBox_);
 
-	// Signed out, or pasting another account's key
+	// Signed out, or switching to another account
 	connectBox_ = new RevealBox(kCardGap, accountCard);
 	QWidget *connectPane = connectBox_->content();
 	auto *connectLayout = connectBox_->contentLayout();
-	connectLayout->setSpacing(8);
+	connectLayout->setSpacing(0);
 
 	connectHint_ = new SwapLabel(connectPane);
 	connectHint_->setSecondary(true);
 	connectHint_->setText(tr_("Dock.ConnectHint"));
+	connectLayout->addWidget(connectHint_);
 
-	apiKeyInput_ = new QLineEdit(connectPane);
+	const auto makeButton = [](const char *text, const char *look, QWidget *parent) {
+		auto *made = new QPushButton(tr_(text), parent);
+		made->setObjectName(QString::fromUtf8(look));
+		return made;
+	};
+	const auto makeRow = [](std::initializer_list<QWidget *> parts) {
+		auto *row = new QHBoxLayout();
+		row->setSpacing(6);
+		for (QWidget *part : parts)
+			row->addWidget(part, row->count() == 0 ? 1 : 0);
+		return row;
+	};
+	const auto makeLink = [&](const char *text, QWidget *parent) {
+		auto *made = makeButton(text, "scLinkBtn", parent);
+		made->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+		return made;
+	};
+
+	browserBox_ = new RevealBox(8, connectPane);
+	QWidget *browserPane = browserBox_->content();
+	browserBox_->contentLayout()->setSpacing(6);
+	signInBtn_ = makeButton("Dock.SignIn", "scPrimaryBtn", browserPane);
+	cancelSwitchBtn_ = makeButton("Dock.CancelSwitch", "scSecondaryBtn", browserPane);
+	cancelSwitchBtn_->setVisible(false);
+	auto *useKeyBtn = makeLink("Dock.UseKey", browserPane);
+	browserBox_->contentLayout()->addLayout(makeRow({signInBtn_, cancelSwitchBtn_}));
+	browserBox_->contentLayout()->addWidget(useKeyBtn, 0, Qt::AlignHCenter);
+	connectLayout->addWidget(browserBox_);
+
+	codeBox_ = new RevealBox(8, connectPane);
+	QWidget *codePane = codeBox_->content();
+	codeBox_->contentLayout()->setSpacing(6);
+	codeLabel_ = new SwapLabel(codePane);
+	codeLabel_->setObjectName(QStringLiteral("scCode"));
+	codeLabel_->setSingleLine(true);
+	codeLabel_->setText(noCodeYet());
+	elsewhereLabel_ = new SwapLabel(codePane);
+	elsewhereLabel_->setSecondary(true);
+	openAgainBtn_ = makeButton("Dock.OpenAgain", "scSecondaryBtn", codePane);
+	cancelSignInBtn_ = makeButton("Dock.CancelSwitch", "scSecondaryBtn", codePane);
+	codeBox_->contentLayout()->addWidget(codeLabel_);
+	codeBox_->contentLayout()->addWidget(elsewhereLabel_);
+	codeBox_->contentLayout()->addLayout(makeRow({openAgainBtn_, cancelSignInBtn_}));
+	auto *keyNotCodeBtn = makeLink("Dock.UseKey", codePane);
+	codeBox_->contentLayout()->addWidget(keyNotCodeBtn, 0, Qt::AlignHCenter);
+	connectLayout->addWidget(codeBox_);
+
+	keyBox_ = new RevealBox(8, connectPane);
+	QWidget *keyPane = keyBox_->content();
+	keyBox_->contentLayout()->setSpacing(6);
+	apiKeyInput_ = new QLineEdit(keyPane);
 	apiKeyInput_->setObjectName(QStringLiteral("scInput"));
 	apiKeyInput_->setEchoMode(QLineEdit::Password);
 	apiKeyInput_->setPlaceholderText(tr_("Dock.ApiKeyPlaceholder"));
-
-	auto *connectActions = new QHBoxLayout();
-	connectActions->setSpacing(6);
-	connectBtn_ = new QPushButton(tr_("Dock.Connect"), connectPane);
-	connectBtn_->setObjectName(QStringLiteral("scPrimaryBtn"));
-	auto *getKeyBtn = new QPushButton(tr_("Dock.GetKey"), connectPane);
-	getKeyBtn->setObjectName(QStringLiteral("scSecondaryBtn"));
-	cancelSwitchBtn_ = new QPushButton(tr_("Dock.CancelSwitch"), connectPane);
-	cancelSwitchBtn_->setObjectName(QStringLiteral("scSecondaryBtn"));
-	cancelSwitchBtn_->setVisible(false);
-	connectActions->addWidget(connectBtn_, 1);
-	connectActions->addWidget(getKeyBtn);
-
-	connectLayout->addWidget(connectHint_);
-	auto *keyRow = new QHBoxLayout();
-	keyRow->setSpacing(6);
-	keyRow->addWidget(apiKeyInput_, 1);
-	keyRow->addWidget(cancelSwitchBtn_);
-	connectLayout->addLayout(keyRow);
-	connectLayout->addLayout(connectActions);
+	connectBtn_ = makeButton("Dock.Connect", "scPrimaryBtn", keyPane);
+	auto *getKeyBtn = makeButton("Dock.GetKey", "scSecondaryBtn", keyPane);
+	cancelKeySwitchBtn_ = makeButton("Dock.CancelSwitch", "scSecondaryBtn", keyPane);
+	cancelKeySwitchBtn_->setVisible(false);
+	auto *useBrowserBtn = makeLink("Dock.UseBrowser", keyPane);
+	keyBox_->contentLayout()->addLayout(makeRow({apiKeyInput_, cancelKeySwitchBtn_}));
+	keyBox_->contentLayout()->addLayout(makeRow({connectBtn_, getKeyBtn}));
+	keyBox_->contentLayout()->addWidget(useBrowserBtn, 0, Qt::AlignHCenter);
+	connectLayout->addWidget(keyBox_);
 	accountLayout->addWidget(connectBox_);
 
 	// Signed in: Restream
@@ -650,7 +713,14 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 	connect(connectBtn_, &QPushButton::clicked, this, &Dock::connectAccount);
 	connect(apiKeyInput_, &QLineEdit::returnPressed, this, &Dock::connectAccount);
 	connect(switchBtn_, &QPushButton::clicked, this, &Dock::startSwitch);
+	connect(signInBtn_, &QPushButton::clicked, this, &Dock::signInWithBrowser);
+	connect(openAgainBtn_, &QPushButton::clicked, this, &Dock::openSignInPage);
+	connect(cancelSignInBtn_, &QPushButton::clicked, this, &Dock::cancelSignIn);
+	connect(useKeyBtn, &QPushButton::clicked, this, &Dock::useApiKey);
+	connect(keyNotCodeBtn, &QPushButton::clicked, this, &Dock::useApiKey);
+	connect(useBrowserBtn, &QPushButton::clicked, this, &Dock::useBrowser);
 	connect(cancelSwitchBtn_, &QPushButton::clicked, this, &Dock::cancelSwitch);
+	connect(cancelKeySwitchBtn_, &QPushButton::clicked, this, &Dock::cancelSwitch);
 	connect(logOutBtn_, &QPushButton::clicked, this, &Dock::logOut);
 	connect(linkRestreamBtn_, &QPushButton::clicked, this, &Dock::linkRestream);
 	connect(serverCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
@@ -663,6 +733,23 @@ Dock::Dock(QWidget *parent) : QWidget(parent)
 		[]() { QDesktopServices::openUrl(QUrl(QString::fromUtf8(kDashboard))); });
 	connect(open, &QPushButton::clicked, this,
 		[]() { QDesktopServices::openUrl(QUrl(QString::fromUtf8(kDashboard))); });
+
+	signIn_ = new SignIn(this);
+	signIn_->onCode = [this]() {
+		updateAccountUi();
+		openSignInPage();
+	};
+	signIn_->onApproved = [this](const std::string &key) {
+		checkKey(key);
+	};
+	signIn_->onFailed = [this](SignIn::Failure failure, const HttpResponse &said) {
+		if (failure == SignIn::Failure::Unsupported)
+			useKey_ = true;
+		connectFailed(failure == SignIn::Failure::Denied        ? tr_("Dock.SignInDenied")
+			      : failure == SignIn::Failure::Expired     ? tr_("Dock.SignInExpired")
+			      : failure == SignIn::Failure::Unsupported ? tr_("Dock.SignInUnsupported")
+									: signInErrorText(said));
+	};
 
 	setClipMinutes(1);
 }
@@ -818,6 +905,11 @@ void Dock::applyStyle()
 #stormclipDock #scLinkBtn:disabled {
 	color: rgba(180, 188, 200, 0.38);
 }
+#stormclipDock #scCode QLabel {
+	font-size: 22px;
+	font-weight: 700;
+	letter-spacing: 2px;
+}
 #stormclipDock #scAccountName QLabel {
 	font-size: 13px;
 	font-weight: 600;
@@ -913,6 +1005,7 @@ void Dock::prepareShutdown()
 	streamingStarting_ = false;
 	cleanVideoTrack_.detach();
 	alive_->store(false);
+	signIn_->shutDown();
 	if (pollTimer_)
 		pollTimer_->stop();
 	if (layoutDebounceTimer_)
@@ -923,6 +1016,10 @@ void Dock::prepareShutdown()
 		button_->setEnabled(false);
 	if (connectBtn_)
 		connectBtn_->setEnabled(false);
+	if (signInBtn_)
+		signInBtn_->setEnabled(false);
+	if (openAgainBtn_)
+		openAgainBtn_->setEnabled(false);
 	if (switchBtn_)
 		switchBtn_->setEnabled(false);
 	if (linkRestreamBtn_)
@@ -1786,14 +1883,33 @@ void Dock::updateAccountUi()
 
 	// What a box holds is settled before the box opens on it.
 	const bool askForKey = !connected || switching_;
-	if (askForKey && !connectBox_->isOpen())
+	const bool waiting = signIn_->running();
+	if ((askForKey && !connectBox_->isOpen()) || (!switching_ && !connected)) {
 		cancelSwitchBtn_->setVisible(switching_);
-	else if (!switching_ && !connected)
-		cancelSwitchBtn_->setVisible(false);
+		cancelKeySwitchBtn_->setVisible(switching_);
+	}
 	if (askForKey) {
-		connectHint_->setText(!switching_               ? tr_("Dock.ConnectHint")
-				      : accountName().isEmpty() ? tr_("Dock.SwitchHintNoName")
-								: tr_("Dock.SwitchHint").arg(accountName()));
+		const QString name = accountName();
+		if (switching_ && name.isEmpty())
+			connectHint_->setText(waiting ? tr_("Dock.SwitchCodeHintNoName")
+						      : tr_("Dock.SwitchHintNoName"));
+		else if (switching_)
+			connectHint_->setText(
+				(waiting ? tr_("Dock.SwitchCodeHint") : tr_("Dock.SwitchHint")).arg(name));
+		else
+			connectHint_->setText(waiting ? tr_("Dock.SignInHint") : tr_("Dock.ConnectHint"));
+		if (waiting) {
+			codeLabel_->setText(signIn_->code().isEmpty() ? noCodeYet() : signIn_->code());
+			// Held together, so the address never breaks at its slash.
+			const QString address = QString::fromStdString(signInPage()).section(QStringLiteral("//"), 1);
+			elsewhereLabel_->setText(
+				tr_("Dock.SignInElsewhere")
+					.arg(QString(address).replace(QLatin1Char('/'), QStringLiteral("/\u2060"))));
+		}
+		openAgainBtn_->setEnabled(waiting && !signIn_->code().isEmpty() && !connecting_);
+		browserBox_->setOpen(!waiting && !useKey_);
+		codeBox_->setOpen(waiting);
+		keyBox_->setOpen(!waiting && useKey_);
 	}
 	accountBox_->setOpen(!askForKey);
 	connectBox_->setOpen(askForKey);
@@ -2006,16 +2122,73 @@ void Dock::setClipMinutes(int minutes)
 
 void Dock::startSwitch()
 {
-	if (shuttingDown_ || switching_ || connecting_ || linkingRestream_ || apiKey_.empty())
+	if (shuttingDown_ || switching_ || connecting_ || linkingRestream_ || apiKey_.empty() || isSelfTestArmed())
 		return;
 	if (obs_frontend_streaming_active()) {
 		accountNote_->setText(tr_("Dock.SwitchWhileLive"));
 		return;
 	}
 	switching_ = true;
+	useKey_ = false;
+	signInWithBrowser();
+}
+
+void Dock::signInWithBrowser()
+{
+	if (shuttingDown_ || connecting_ || signIn_->running() || isSelfTestArmed())
+		return;
+	useKey_ = false;
+	accountNote_->setText(QString());
+	signIn_->start(apiBaseUrl());
+	updateAccountUi();
+}
+
+/** The page that approves. It takes the code typed by hand too, so any other device will do. */
+std::string Dock::signInPage() const
+{
+	return qEnvironmentVariableIsEmpty("STORMCLIP_API_BASE") ? std::string(kSignInPage) : apiBaseUrl() + "/connect";
+}
+
+void Dock::openSignInPage()
+{
+	if (shuttingDown_ || signIn_->code().isEmpty() || isSelfTestArmed())
+		return;
+	QDesktopServices::openUrl(
+		QUrl(QString::fromStdString(signInPage()) + QStringLiteral("?code=") + signIn_->code()));
+}
+
+void Dock::cancelSignIn()
+{
+	if (switching_) {
+		cancelSwitch();
+		return;
+	}
+	++connectSeq_;
+	connecting_ = false;
+	signIn_->stop();
+	accountNote_->setText(QString());
+	updateAccountUi();
+}
+
+void Dock::useApiKey()
+{
+	if (connecting_)
+		return;
+	signIn_->stop();
+	useKey_ = true;
 	accountNote_->setText(QString());
 	updateAccountUi();
 	apiKeyInput_->setFocus();
+}
+
+void Dock::useBrowser()
+{
+	if (connecting_)
+		return;
+	useKey_ = false;
+	apiKeyInput_->clear();
+	accountNote_->setText(QString());
+	updateAccountUi();
 }
 
 void Dock::cancelSwitch()
@@ -2026,6 +2199,8 @@ void Dock::cancelSwitch()
 	++connectSeq_;
 	switching_ = false;
 	connecting_ = false;
+	useKey_ = false;
+	signIn_->stop();
 	apiKeyInput_->clear();
 	accountNote_->setText(QString());
 	updateAccountUi();
@@ -2034,6 +2209,8 @@ void Dock::cancelSwitch()
 void Dock::connectFailed(const QString &message)
 {
 	connecting_ = false;
+	// A key the browser approved and the dock cannot use is taken back.
+	signIn_->stop();
 	accountNote_->setText(message);
 	updateAccountUi();
 }
@@ -2047,7 +2224,12 @@ void Dock::connectAccount()
 		accountNote_->setText(tr_("Dock.InvalidKey"));
 		return;
 	}
+	checkKey(key);
+}
 
+/** Whose key is it, and what is the account's Restream? Only an answer to that makes the dock that account. */
+void Dock::checkKey(const std::string &key)
+{
 	connecting_ = true;
 	accountNote_->setText(tr_("Dock.Connecting"));
 	updateAccountUi();
@@ -2138,10 +2320,15 @@ void Dock::finishConnect(const std::string &key, RestreamView view)
 		std::fill(pendingRestreamLink_->streamKey.begin(), pendingRestreamLink_->streamKey.end(), '\0');
 		pendingRestreamLink_.reset();
 	}
-	if (switched)
+	signIn_->finish();
+	if (switched) {
+		if (apiKey_ != key)
+			revokeOwnKey(apiKey_);
 		forgetSession();
+	}
 	connecting_ = false;
 	switching_ = false;
+	useKey_ = false;
 	++restreamSeq_;
 	++liveSeq_;
 	apiKey_ = key;
@@ -2165,6 +2352,21 @@ void Dock::finishConnect(const std::string &key, RestreamView view)
 		pushSceneLayout(true, true);
 	else if (stopPushPending_)
 		pushSceneLayout(false, true);
+}
+
+/** Nobody uses this key again. The server revokes one that a sign-in made, and leaves one the person made alone. */
+void Dock::revokeOwnKey(const std::string &key)
+{
+	if (key.empty())
+		return;
+	HttpRequest req;
+	req.method = "DELETE";
+	req.url = apiBaseUrl() + "/v1/device/key";
+	req.bearerToken = key;
+	httpSend(std::move(req), [](HttpResponse resp) {
+		if (!resp.error.empty() || (resp.status != 200 && resp.status != 401 && resp.status != 404))
+			obs_log(LOG_WARNING, "could not revoke the key this computer used (HTTP %d)", resp.status);
+	});
 }
 
 /** Drop everything that belongs to the account in use. What the dock shows is the caller's to update. */
@@ -2208,6 +2410,8 @@ void Dock::resetAccountSession(const QString &accountMessage)
 	++connectSeq_;
 	connecting_ = false;
 	switching_ = false;
+	useKey_ = false;
+	signIn_->stop();
 	accountNote_->setText(accountMessage);
 	updateAccountUi();
 	updateSceneLayoutSyncNote();
@@ -2217,7 +2421,7 @@ void Dock::resetAccountSession(const QString &accountMessage)
 void Dock::handleAuthRejected()
 {
 	if (clearApiKey()) {
-		resetAccountSession(tr_("Dock.AuthFailed"));
+		resetAccountSession(tr_("Dock.SignedOut"));
 		return;
 	}
 	preservePendingStop();
@@ -2238,6 +2442,8 @@ void Dock::handleAuthRejected()
 	++connectSeq_;
 	connecting_ = false;
 	switching_ = false;
+	useKey_ = false;
+	signIn_->stop();
 	linkingRestream_ = false;
 	savingTitle_ = false;
 	clipping_ = false;
@@ -2256,6 +2462,7 @@ void Dock::logOut()
 		accountNote_->setText(tr_("Dock.DisconnectFailed"));
 		return;
 	}
+	revokeOwnKey(apiKey_);
 	resetAccountSession(QString());
 }
 

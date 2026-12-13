@@ -74,6 +74,8 @@ target_sources(
     src/secrets.hpp
     src/setup.cpp
     src/setup.hpp
+    src/sign-in.cpp
+    src/sign-in.hpp
     src/spring.hpp
     src/swap-label.cpp
     src/swap-label.hpp

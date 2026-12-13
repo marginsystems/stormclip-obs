@@ -406,6 +406,41 @@ void testAccountNameAndStreamRoute()
 	check(streamRoute("rs_bob", true, fresh) == StreamRoute::OtherKey, "a key before this account has one");
 }
 
+static void testSignIn()
+{
+	using stormclip::SignInStatus;
+	auto begun = stormclip::parseSignInStart(R"({"id": "abc_-9", "code": "KX4-7QM", "expiresIn": 600})");
+	check(begun && begun->id == "abc_-9" && begun->code == "KX4-7QM" && begun->expiresInSec == 600,
+	      "reads a sign-in that began");
+	for (const char *json :
+	     {"", "[]", R"({"id": "a", "code": "KX4-7QM"})", R"({"id": "", "code": "KX4-7QM", "expiresIn": 600})",
+	      R"({"id": "a", "code": "KX4&x=1", "expiresIn": 600})",
+	      R"({"id": "a", "code": "kx4-7qm", "expiresIn": 600})", R"({"id": "a", "code": "KX", "expiresIn": 600})",
+	      R"({"id": "a", "code": "KX4-7QM", "expiresIn": 0})", R"({"id": 7, "code": "KX4-7QM", "expiresIn": 600})"})
+		check(!stormclip::parseSignInStart(json), "refuses a sign-in of the wrong shape");
+
+	auto waiting = stormclip::parseSignInWait(R"({"status": "waiting"})");
+	check(waiting && waiting->status == SignInStatus::Waiting, "still waiting");
+	auto yes = stormclip::parseSignInWait(
+		R"({"status": "approved", "keyId": "Ab3_-xyz9012", "account": {"name": "ann_tv"}})");
+	check(yes && yes->status == SignInStatus::Approved && yes->keyId == "Ab3_-xyz9012",
+	      "approved, with its key id");
+	auto no = stormclip::parseSignInWait(R"({"status": "denied"})");
+	check(no && no->status == SignInStatus::Denied, "turned down");
+	auto late = stormclip::parseSignInWait(R"({"status": "expired"})");
+	check(late && late->status == SignInStatus::Expired, "over");
+	for (const char *json : {"", "{}", R"({"status": "maybe"})", R"({"status": "approved"})",
+				 R"({"status": "approved", "keyId": "short"})",
+				 R"({"status": "approved", "keyId": "Ab3.-xyz9012"})", R"({"status": 1})"})
+		check(!stormclip::parseSignInWait(json), "refuses an answer it cannot use");
+
+	check(stormclip::buildSignInBody("obs-mac", "00ff") == R"({"client":"obs-mac","keyHash":"00ff"})",
+	      "the body that starts a sign-in");
+	check(stormclip::buildSignInIdBody("a\"b") == R"({"id":"a\"b"})", "the request id is escaped");
+	const std::string key = "sck_Ab3_-xyz9012." + std::string(43, 'k');
+	check(stormclip::isPlausibleApiKey(key), "the key put together from both halves is one the dock takes");
+}
+
 int main()
 {
 	testParseRestreamView();
@@ -415,6 +450,7 @@ int main()
 	testBodiesApiKeyAndRedaction();
 	testTitleSyncParsingAndSummary();
 	testAccountNameAndStreamRoute();
+	testSignIn();
 	if (failed > 0) {
 		std::cerr << failed << " check(s) failed\n";
 		return EXIT_FAILURE;

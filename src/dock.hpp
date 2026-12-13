@@ -47,6 +47,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 namespace stormclip {
 
 class RevealBox;
+class SignIn;
 class SwapLabel;
 
 /** True only when STORMCLIP_SELFTEST points to an existing folder opted in with a .stormclip-selftest sentinel. */
@@ -97,6 +98,11 @@ private slots:
 	void apply();
 	void toggleCleanAudio();
 	void toggleCleanVideo();
+	void signInWithBrowser();
+	void openSignInPage();
+	void cancelSignIn();
+	void useApiKey();
+	void useBrowser();
 	void connectAccount();
 	void logOut();
 	void startSwitch();
@@ -121,6 +127,9 @@ private:
 	QString accountName() const;
 	void takeView(RestreamView view);
 	void connectFailed(const QString &message);
+	void checkKey(const std::string &key);
+	void revokeOwnKey(const std::string &key);
+	std::string signInPage() const;
 	void connectWithoutRestream(const std::string &key, uint64_t attempt);
 	void finishConnect(const std::string &key, RestreamView view);
 	void forgetSession();
@@ -161,7 +170,19 @@ private:
 	SwapLabel *connectHint_ = nullptr;
 	QLineEdit *apiKeyInput_ = nullptr;
 	QPushButton *connectBtn_ = nullptr;
+	/** One of these three is open inside the connect box: the browser, the code it has to approve, or a pasted key. */
+	RevealBox *browserBox_ = nullptr;
+	RevealBox *codeBox_ = nullptr;
+	RevealBox *keyBox_ = nullptr;
+	QPushButton *signInBtn_ = nullptr;
+	SwapLabel *codeLabel_ = nullptr;
+	SwapLabel *elsewhereLabel_ = nullptr;
+	QPushButton *openAgainBtn_ = nullptr;
+	QPushButton *cancelSignInBtn_ = nullptr;
+	/** Leave the switch, from the browser's box and from the key's. */
 	QPushButton *cancelSwitchBtn_ = nullptr;
+	QPushButton *cancelKeySwitchBtn_ = nullptr;
+	SignIn *signIn_ = nullptr;
 	RevealBox *connectedBox_ = nullptr;
 	RevealBox *restreamBox_ = nullptr;
 	SwapLabel *restreamStatus_ = nullptr;
@@ -260,8 +281,10 @@ private:
 
 	bool applying_ = false;
 	bool connecting_ = false;
-	/** Another account's key is being asked for; the account in use stays until that key is accepted. */
+	/** Another account is being signed in to; the account in use stays until that one is accepted. */
 	bool switching_ = false;
+	/** The person would rather paste an API key. */
+	bool useKey_ = false;
 	bool linkingRestream_ = false;
 	bool savingTitle_ = false;
 	bool clipping_ = false;

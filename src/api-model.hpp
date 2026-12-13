@@ -92,6 +92,21 @@ struct ClipResult {
 	std::string jobId;
 };
 
+/** A browser sign-in that has begun: the request's id, which only this dock knows, and the code to show. */
+struct SignInStart {
+	std::string id;
+	std::string code;
+	int expiresInSec = 0;
+};
+
+enum class SignInStatus { Waiting, Approved, Denied, Expired };
+
+struct SignInWait {
+	SignInStatus status = SignInStatus::Waiting;
+	/** The new key's public half, when approved. */
+	std::string keyId;
+};
+
 /** Parse GET /v1/restream JSON into RestreamView. Returns std::nullopt on malformed JSON. */
 std::optional<RestreamView> parseRestreamView(const std::string &json);
 
@@ -104,12 +119,20 @@ std::optional<std::vector<LiveRecording>> parseLiveRecordings(const std::string 
 /** Parse POST /v1/live/:id/clip JSON into ClipResult. */
 std::optional<ClipResult> parseClipResult(const std::string &json);
 
+/** Parse POST /v1/device JSON. Nothing when the id or the code has a shape it should not: the code goes into a web address. */
+std::optional<SignInStart> parseSignInStart(const std::string &json);
+
+/** Parse POST /v1/device/wait JSON. Nothing for a status this version does not know or a key id that is none. */
+std::optional<SignInWait> parseSignInWait(const std::string &json);
+
 /** Extract {"error": "..."} message from a StormClip API error body, or empty string if absent. */
 std::string parseErrorMessage(const std::string &json);
 
 /** Build JSON request bodies safely escaped for UTF-8 strings. */
 std::string buildTitleBody(const std::string &title);
 std::string buildClipBody(int minutes);
+std::string buildSignInBody(const std::string &client, const std::string &keyHash);
+std::string buildSignInIdBody(const std::string &id);
 
 /** Validate that a server URL is a safe rtmp:// or rtmps:// ingest URL with a path. */
 bool isValidRtmpUrl(const std::string &url);

@@ -649,6 +649,58 @@ std::optional<ClipResult> parseClipResult(const std::string &json)
 	return ClipResult{jobId->asString()};
 }
 
+std::optional<SignInStart> parseSignInStart(const std::string &json)
+{
+	auto parsed = JsonParser(json).parse();
+	if (!parsed || !parsed->isObject())
+		return std::nullopt;
+	const auto *id = parsed->field("id");
+	const auto *code = parsed->field("code");
+	const auto *expires = parsed->field("expiresIn");
+	if (!id || !id->isString() || !code || !code->isString() || !expires || !expires->isNumber())
+		return std::nullopt;
+	SignInStart out{id->asString(), code->asString(), 0};
+	if (out.id.empty() || out.id.size() > 100 || out.code.size() < 4 || out.code.size() > 12)
+		return std::nullopt;
+	for (unsigned char c : out.code) {
+		if (!std::isdigit(c) && !(c >= 'A' && c <= 'Z') && c != '-')
+			return std::nullopt;
+	}
+	out.expiresInSec = std::min(expires->asInt(), 3600);
+	if (out.expiresInSec < 1)
+		return std::nullopt;
+	return out;
+}
+
+std::optional<SignInWait> parseSignInWait(const std::string &json)
+{
+	auto parsed = JsonParser(json).parse();
+	if (!parsed || !parsed->isObject())
+		return std::nullopt;
+	const auto *status = parsed->field("status");
+	if (!status || !status->isString())
+		return std::nullopt;
+	const std::string said = status->asString();
+	if (said == "waiting")
+		return SignInWait{SignInStatus::Waiting, {}};
+	if (said == "denied")
+		return SignInWait{SignInStatus::Denied, {}};
+	if (said == "expired")
+		return SignInWait{SignInStatus::Expired, {}};
+	if (said != "approved")
+		return std::nullopt;
+	const auto *keyId = parsed->field("keyId");
+	if (!keyId || !keyId->isString())
+		return std::nullopt;
+	const std::string id = keyId->asString();
+	const bool shaped = id.size() == 12 && std::all_of(id.begin(), id.end(), [](unsigned char c) {
+				    return std::isalnum(c) || c == '-' || c == '_';
+			    });
+	if (!shaped)
+		return std::nullopt;
+	return SignInWait{SignInStatus::Approved, id};
+}
+
 std::string parseErrorMessage(const std::string &json)
 {
 	auto parsed = JsonParser(json).parse();
@@ -667,6 +719,16 @@ std::string buildClipBody(int minutes)
 {
 	const int clamped = std::max(1, std::min(minutes, 60));
 	return "{\"minutes\":" + std::to_string(clamped) + "}";
+}
+
+std::string buildSignInBody(const std::string &client, const std::string &keyHash)
+{
+	return "{\"client\":" + jsonEscape(client) + ",\"keyHash\":" + jsonEscape(keyHash) + "}";
+}
+
+std::string buildSignInIdBody(const std::string &id)
+{
+	return "{\"id\":" + jsonEscape(id) + "}";
 }
 
 bool isValidIpv4Literal(const std::string &ip)

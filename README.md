@@ -4,7 +4,7 @@ A plugin that connects OBS Studio to [StormClip](https://stormclip.live), the se
 
 If StormClip for OBS is useful to you, please [star the repository](https://github.com/marginsystems/stormclip-obs): it helps other developers find it.
 
-## What it does today (0.3.0)
+## What it does today (0.4.0)
 
 It adds a **StormClip** dock to OBS Studio with five cards:
 
@@ -19,7 +19,7 @@ It adds a **StormClip** dock to OBS Studio with five cards:
 | Output size | Your output size, scaled down to 1080p when it is larger |
 | Audio | 160 kbps on the stream's track |
 
-2. **StormClip account & Restream ingest:** connect your StormClip account using an API key (`sck_...` from Dashboard → Integrations → API keys, stored in your macOS Keychain or Windows Credential Manager; on Ubuntu it is stored in a user-only (0600) file named `api-key` in OBS's module config folder, not in a keychain), see which account the dock is on, **Switch account** by pasting another account's key (the current one stays connected until the new key is accepted, and not while you are streaming) or **Log out**, get told when OBS is not set to stream through this account's Restream, see live Restream relay & Twitch/Kick/YouTube destination status, pick your nearest StormClip edge server, link OBS to StormClip Restream in one click, and update your stream title directly from OBS.
+2. **StormClip account & Restream ingest:** press **Sign in with your browser**, check that the page at clipswarm.ai shows the code the dock shows, and approve. Any browser will do, on this computer or on your phone (open `clipswarm.ai/connect` and type the code). You can paste an API key instead (`sck_...` from Dashboard → Integrations → API keys). The key is stored in your macOS Keychain or Windows Credential Manager; on Ubuntu it is stored in a user-only (0600) file named `api-key` in OBS's module config folder, not in a keychain), see which account the dock is on, **Switch account** the same way (the current one stays connected until the new one is approved, and not while you are streaming) or **Log out** (a key the browser sign-in made is revoked), get told when OBS is not set to stream through this account's Restream, see live Restream relay & Twitch/Kick/YouTube destination status, pick your nearest StormClip edge server, link OBS to StormClip Restream in one click, and update your stream title directly from OBS.
 3. **Instant live clip & OBS hotkey:** trigger a clip of the last `1m`, `2m`, or `5m` of your live StormClip recording right from the dock (the dock offers all three durations). The **StormClip: Clip Last Minute** hotkey in **OBS Settings → Hotkeys** is fixed at `1m` and has no duration choice.
 4. **Clean clip audio (multitrack music exclusion):** one click enables OBS's Custom Server VOD Track (a separate clip audio track distinct from your live stream track, at `128` kbps in Advanced mode or your stream audio bitrate in Simple mode) inside the `StormClip` profile so Restream carries a clean audio track alongside your live mix. Check any music source (such as Spotify or Background Music) in the dock to exclude it from the clip audio track without changing its live stream routing.
 5. **Clip layout & Clean Facecam Layer:** reads your active OBS Program scene graph (including groups, nested scenes, crops, and bounds) and sends tiny JSON layout snapshots to StormClip (`PUT /v1/live/layout`) only when you go live, switch scenes, or move/resize/toggle a video source, so 9:16 stacked/crop/fit clips use exact coordinates with zero extra video bandwidth. Override any video source's role (`Facecam`, `Gameplay`, `Ignore`) in the dock for console capture cards, browser cameras, or VTuber windows. Optionally enable **Clean Facecam Layer** to send your active facecam at 720p (1200 kbps) on Enhanced RTMP v2 Video Track 1 while adjusting the main composed stream to 4800 kbps (same 6000 kbps total upload): ClipSwarm strips Track 1 before forwarding to Twitch/Kick/YouTube and uses the sharp 720p facecam directly for the top half of vertical stacked clips.
@@ -30,7 +30,6 @@ The dock appears at the right side of OBS the first time the plugin runs. After 
 
 ## What is planned
 
-- One-click browser sign-in from the dock (no API key copy-paste).
 - Separate clean gameplay layer alongside the clean facecam layer.
 
 ## Requirements
