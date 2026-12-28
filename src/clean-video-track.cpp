@@ -27,14 +27,14 @@ namespace stormclip {
 
 namespace {
 
-void applyFacecamBounds(obs_sceneitem_t *item)
+void applyLayerBounds(obs_sceneitem_t *item)
 {
 	if (!item)
 		return;
 	struct vec2 pos = {0.0f, 0.0f};
 	struct vec2 bounds = {static_cast<float>(kCleanFacecamWidth), static_cast<float>(kCleanFacecamHeight)};
 	obs_sceneitem_set_pos(item, &pos);
-	obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_SCALE_OUTER);
+	obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_SCALE_INNER);
 	obs_sceneitem_set_bounds_alignment(item, OBS_ALIGN_CENTER);
 	obs_sceneitem_set_bounds(item, &bounds);
 }
@@ -82,10 +82,11 @@ bool CleanVideoTrackController::outputStartConfirmed() const
 }
 
 bool CleanVideoTrackController::attachToStreamingOutput(obs_output_t *output, const std::string &camSourceName,
-							const EncoderChoice &encoderChoice)
+							const EncoderChoice &encoderChoice,
+							const std::string &excludeCamera)
 {
 	if (outputActive() || (encoder_ && obs_encoder_active(encoder_))) {
-		obs_log(LOG_WARNING, "clean facecam track skipped: previous streaming output is still active");
+		obs_log(LOG_WARNING, "clean video track skipped: previous streaming output is still active");
 		return false;
 	}
 	if (!output || camSourceName.empty() || encoderChoice.id.empty()) {
@@ -93,24 +94,52 @@ bool CleanVideoTrackController::attachToStreamingOutput(obs_output_t *output, co
 		return false;
 	}
 	if (obs_output_active(output)) {
-		obs_log(LOG_WARNING, "clean facecam track skipped: streaming output is already active");
+		obs_log(LOG_WARNING, "clean video track skipped: streaming output is already active");
 		return false;
 	}
 	detach();
 	if ((obs_output_get_flags(output) & OBS_OUTPUT_MULTI_TRACK_VIDEO) == 0) {
-		obs_log(LOG_WARNING, "clean facecam track skipped: output does not support multitrack video");
+		obs_log(LOG_WARNING, "clean video track skipped: output does not support multitrack video");
 		return false;
 	}
 
+	const bool screen = layer_ == Layer::Screen;
+	if (obs_output_get_video_encoder2(output, slot()) ||
+	    (screen && (camSourceName != kCleanScreenScene || !obs_output_get_video_encoder2(output, 1))))
+		return false;
 	OBSSourceAutoRelease camSrc = obs_get_source_by_name(camSourceName.c_str());
+	if (screen && (!camSrc || !obs_scene_from_source(camSrc))) {
+		obs_log(LOG_WARNING, "clean screen skipped: designated scene not found");
+		return false;
+	}
 	if (!camSrc || (obs_source_get_output_flags(camSrc) & OBS_SOURCE_VIDEO) == 0) {
-		obs_log(LOG_WARNING, "clean facecam track skipped: video source '%s' not found", camSourceName.c_str());
+		obs_log(LOG_WARNING, "clean video track skipped: video source '%s' not found", camSourceName.c_str());
 		return false;
 	}
 
+	if (screen) {
+		// Reject accidental copies of the camera, including nested and hidden scene items.
+		struct CameraCheck {
+			const std::string &name;
+			bool found;
+		} check{excludeCamera, false};
+		obs_source_enum_full_tree(
+			camSrc,
+			[](obs_source_t *, obs_source_t *child, void *data) {
+				auto &camera = *static_cast<CameraCheck *>(data);
+				const char *name = obs_source_get_name(child);
+				if (name && camera.name == name)
+					camera.found = true;
+			},
+			&check);
+		if (excludeCamera.empty() || excludeCamera == camSourceName || check.found) {
+			obs_log(LOG_WARNING, "clean screen skipped: remove the facecam from the dedicated scene");
+			return false;
+		}
+	}
 	struct obs_video_info mainOvi = {};
 	if (!obs_get_video_info(&mainOvi) || mainOvi.fps_num == 0 || mainOvi.fps_den == 0) {
-		obs_log(LOG_WARNING, "clean facecam track skipped: could not read OBS video info");
+		obs_log(LOG_WARNING, "clean video track skipped: could not read OBS video info");
 		return false;
 	}
 
@@ -121,7 +150,7 @@ bool CleanVideoTrackController::attachToStreamingOutput(obs_output_t *output, co
 	camOvi.output_height = static_cast<uint32_t>(kCleanFacecamHeight);
 	camOvi.scale_type = OBS_SCALE_BICUBIC;
 
-	scene_ = obs_scene_create_private("stormclip_clean_facecam");
+	scene_ = obs_scene_create_private(screen ? "clipswarm_clean_screen" : "stormclip_clean_facecam");
 	if (!scene_) {
 		detach();
 		return false;
@@ -131,7 +160,7 @@ bool CleanVideoTrackController::attachToStreamingOutput(obs_output_t *output, co
 		detach();
 		return false;
 	}
-	applyFacecamBounds(item_);
+	applyLayerBounds(item_);
 
 	view_ = obs_view_create();
 	if (!view_) {
@@ -142,13 +171,13 @@ bool CleanVideoTrackController::attachToStreamingOutput(obs_output_t *output, co
 
 	video_t *camVideo = obs_view_add2(view_, &camOvi);
 	if (!camVideo) {
-		obs_log(LOG_WARNING, "clean facecam track failed: obs_view_add2 returned null");
+		obs_log(LOG_WARNING, "clean video track failed: obs_view_add2 returned null");
 		detach();
 		return false;
 	}
 
 	Preset facecamPreset;
-	facecamPreset.videoKbps = kCleanFacecamKbps;
+	facecamPreset.videoKbps = screen ? kCleanScreenKbps : kCleanFacecamKbps;
 	facecamPreset.keyframeSec = 2;
 	facecamPreset.maxHeight = kCleanFacecamHeight;
 
@@ -160,18 +189,20 @@ bool CleanVideoTrackController::attachToStreamingOutput(obs_output_t *output, co
 	for (const Setting &s : encoderSettings(encoderChoice.id, facecamPreset))
 		putSetting(settings, s);
 
-	encoder_ = obs_video_encoder_create(encoderChoice.id.c_str(), "stormclip_facecam_encoder", settings, nullptr);
+	encoder_ = obs_video_encoder_create(encoderChoice.id.c_str(),
+					    screen ? "clipswarm_screen_encoder" : "stormclip_facecam_encoder", settings,
+					    nullptr);
 	if (!encoder_) {
-		obs_log(LOG_WARNING, "clean facecam track failed: could not create encoder '%s'",
+		obs_log(LOG_WARNING, "clean video track failed: could not create encoder '%s'",
 			encoderChoice.id.c_str());
 		detach();
 		return false;
 	}
 
 	obs_encoder_set_video(encoder_, camVideo);
-	obs_output_set_video_encoder2(output, encoder_, 1);
-	if (obs_output_get_video_encoder2(output, 1) != encoder_) {
-		obs_log(LOG_WARNING, "clean facecam track failed: output rejected video encoder slot 1");
+	obs_output_set_video_encoder2(output, encoder_, slot());
+	if (obs_output_get_video_encoder2(output, slot()) != encoder_) {
+		obs_log(LOG_WARNING, "clean video track failed: output rejected video encoder slot %zu", slot());
 		detach();
 		return false;
 	}
@@ -184,15 +215,16 @@ bool CleanVideoTrackController::attachToStreamingOutput(obs_output_t *output, co
 	}
 	activeSourceName_ = camSourceName;
 	attached_ = true;
-	obs_log(LOG_INFO, "clean facecam layer attached on Track 1 (%dx%d @ %d kbps via %s, source '%s')",
-		kCleanFacecamWidth, kCleanFacecamHeight, kCleanFacecamKbps, encoderChoice.id.c_str(),
-		camSourceName.c_str());
+	obs_log(LOG_INFO, "clean %s layer attached on Track %zu (%dx%d @ %d kbps via %s, source '%s')",
+		screen ? "screen" : "facecam", slot(), kCleanFacecamWidth, kCleanFacecamHeight, facecamPreset.videoKbps,
+		encoderChoice.id.c_str(), camSourceName.c_str());
 	return true;
 }
 
 void CleanVideoTrackController::updateSource(const std::string &camSourceName)
 {
-	if (!attached_ || !scene_ || camSourceName.empty() || camSourceName == activeSourceName_)
+	if (layer_ == Layer::Screen || !attached_ || !scene_ || camSourceName.empty() ||
+	    camSourceName == activeSourceName_)
 		return;
 	OBSSourceAutoRelease nextSrc = obs_get_source_by_name(camSourceName.c_str());
 	if (!nextSrc || (obs_source_get_output_flags(nextSrc) & OBS_SOURCE_VIDEO) == 0)
@@ -201,7 +233,7 @@ void CleanVideoTrackController::updateSource(const std::string &camSourceName)
 	obs_sceneitem_t *nextItem = obs_scene_add(scene_, nextSrc);
 	if (!nextItem)
 		return;
-	applyFacecamBounds(nextItem);
+	applyLayerBounds(nextItem);
 	if (item_)
 		obs_sceneitem_remove(item_);
 	item_ = nextItem;
@@ -214,11 +246,11 @@ void CleanVideoTrackController::detach()
 	if (weakOutput_) {
 		OBSOutputAutoRelease out = obs_weak_output_get_output(weakOutput_);
 		if (out && obs_output_active(out)) {
-			obs_log(LOG_WARNING, "clean facecam track detach skipped: streaming output is still active");
+			obs_log(LOG_WARNING, "clean video track detach skipped: streaming output is still active");
 			return;
 		}
 		if (encoder_ && obs_encoder_active(encoder_)) {
-			obs_log(LOG_WARNING, "clean facecam track detach skipped: encoder is still active");
+			obs_log(LOG_WARNING, "clean video track detach skipped: encoder is still active");
 			return;
 		}
 		if (startingSignalConnected_ && out) {
@@ -227,12 +259,12 @@ void CleanVideoTrackController::detach()
 		}
 		startingSignalConnected_ = false;
 		outputStarting_.store(false, std::memory_order_release);
-		if (out && obs_output_get_video_encoder2(out, 1) == encoder_)
-			obs_output_set_video_encoder2(out, nullptr, 1);
+		if (out && obs_output_get_video_encoder2(out, slot()) == encoder_)
+			obs_output_set_video_encoder2(out, nullptr, slot());
 		obs_weak_output_release(weakOutput_);
 		weakOutput_ = nullptr;
 	} else if (encoder_ && obs_encoder_active(encoder_)) {
-		obs_log(LOG_WARNING, "clean facecam track detach skipped: encoder is still active");
+		obs_log(LOG_WARNING, "clean video track detach skipped: encoder is still active");
 		return;
 	}
 	if (encoder_) {

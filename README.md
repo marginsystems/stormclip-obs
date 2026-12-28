@@ -28,9 +28,16 @@ Your own profile is never changed. Where the stream goes, your scenes and your a
 
 The dock appears at the right side of OBS the first time the plugin runs. After that it is wherever you leave it; if you close it, it is in the Docks menu.
 
-## What is planned
+## Optional camera-free screen
 
-- Separate clean gameplay layer alongside the clean facecam layer.
+Track 0 is the broadcast, including the webcam inset. Clean Facecam Layer adds only the camera on Track 1. To supply the picture behind the inset for full-screen stacked clips, you can opt into a separate 1280×720 screen on Track 2. This adds 2400 kbps of video upload (8400 kbps total before audio) and requires a third encoder session.
+
+1. Create a scene named **ClipSwarm Clean Screen** containing only the screen or gameplay and the privacy covers you want recorded. Fit the full picture within the canvas. Leave the webcam out.
+2. Review that scene before opting in. **The scene is sent to ClipSwarm for the entire stream, even while another scene or a break screen is live.** A cover on the broadcast alone does not protect this scene. The plugin checks for the active webcam only at stream start. It does not recheck edits while live. Adding a webcam later, including in a nested scene, will record it on Track 2 and can put the camera in the clip twice. Keep the dedicated scene and its nested scenes unchanged until the stream ends.
+3. Enable Clean Facecam Layer on the StormClip profile. In the plugin config directory (on macOS, `~/Library/Application Support/obs-studio/plugin_config/stormclip/`), create `clean-screen.json` containing `{"enabled":true}`. Set enabled to false before the next stream to turn it off.
+4. Start a ClipSwarm Restream with a visible camera. The OBS log should show the clean screen attached on Track 2. Check `stream_layout` on the recorded job for both video layers (`"cleanScreen":true` means both the Track 1 facecam and the Track 2 screen attached). Forwarding the main picture alone to streaming platforms depends on ClipSwarm stripping Track 2. This plugin cannot enforce that, so confirm your ClipSwarm ingest supports it before you enable the screen.
+
+The screen is off by default. Without the designated scene, a supported ClipSwarm ingest endpoint and an attached camera, the plugin does not attach the extra layer. Older recordings cannot recover the pixels behind the camera.
 
 ## Requirements
 

@@ -901,9 +901,9 @@ bool saveSceneRoleOverrides(const RoleOverrides &overrides)
 	return ok;
 }
 
-bool loadCleanVideoEnabled()
+static bool readLayerEnabled(const char *filename)
 {
-	char *path = obs_module_config_path(kCleanVideoFile);
+	char *path = obs_module_config_path(filename);
 	if (!path)
 		return false;
 	char *raw = os_quick_read_utf8_file(path);
@@ -913,6 +913,16 @@ bool loadCleanVideoEnabled()
 	const bool enabled = parseCleanVideoConfig(raw);
 	bfree(raw);
 	return enabled;
+}
+
+bool loadCleanVideoEnabled()
+{
+	return readLayerEnabled(kCleanVideoFile);
+}
+
+bool loadCleanScreenEnabled()
+{
+	return readLayerEnabled("clean-screen.json");
 }
 
 bool saveCleanVideoEnabled(bool enabled)

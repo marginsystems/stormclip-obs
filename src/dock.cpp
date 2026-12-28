@@ -1003,6 +1003,7 @@ void Dock::prepareShutdown()
 	}
 	shuttingDown_ = true;
 	streamingStarting_ = false;
+	cleanScreenTrack_.detach();
 	cleanVideoTrack_.detach();
 	alive_->store(false);
 	signIn_->shutDown();
@@ -1173,6 +1174,11 @@ void Dock::onStreamingStarting()
 
 	if (plan.facecamKbps > 0) {
 		if (cleanVideoTrack_.attachToStreamingOutput(out, camSource, current.encoder)) {
+			if (shouldAttachCleanScreen(loadCleanScreenEnabled(), cleanVideoTrack_.attached(), svc.keyId,
+						    svc.server) &&
+			    !cleanScreenTrack_.attachToStreamingOutput(out, kCleanScreenScene, current.encoder,
+								       camSource))
+				obs_log(LOG_WARNING, "clean screen unavailable, keeping program and facecam");
 			streamingStarting_ = true;
 			const uint64_t startSeq = ++streamStartSeq_;
 			if (CleanVideoTrackController::applyMainEncoderBitrate(out, plan.mainKbps))
@@ -1200,6 +1206,7 @@ void Dock::onStreamingStarting()
 
 	streamingStarting_ = false;
 	++streamStartSeq_;
+	cleanScreenTrack_.detach();
 	cleanVideoTrack_.detach();
 	if (onStormClip && (cleanVideoEnabled_ || mainBitrateAdjusted_)) {
 		if (CleanVideoTrackController::applyMainEncoderBitrate(out, kTotalVideoBudgetKbps))
@@ -1227,6 +1234,7 @@ void Dock::onStreamingStarted()
 void Dock::detachCleanVideoTrack()
 {
 	streamingStarting_ = false;
+	cleanScreenTrack_.detach();
 	cleanVideoTrack_.detach();
 	if (mainBitrateAdjusted_ && !shuttingDown_ && readCurrent().profile == kProfileName) {
 		OBSOutputAutoRelease out = obs_frontend_get_streaming_output();
@@ -1565,7 +1573,9 @@ void Dock::pushSceneLayout(bool streaming, bool force)
 		activeStreamRestreamKeyId_.clear();
 	}
 
-	const std::string sig = layoutSignature(currentLayout_, streaming, keyId);
+	auto report = currentLayout_;
+	report.cleanScreen = cleanScreenTrack_.attached() && cleanVideoTrack_.attached();
+	const std::string sig = layoutSignature(report, streaming, keyId);
 	if (!force && !lastLayoutPushFailed_ && sig == lastLayoutSignature_)
 		return;
 
@@ -1584,7 +1594,7 @@ void Dock::pushSceneLayout(bool streaming, bool force)
 	req.method = "PUT";
 	req.url = apiBaseUrl() + "/v1/live/layout";
 	req.bearerToken = apiKey_;
-	req.body = buildLayoutBody(currentLayout_, streaming, keyId);
+	req.body = buildLayoutBody(report, streaming, keyId);
 
 	httpSend(std::move(req), [self, alive, gen, seq, sig, streaming, keyId, sentKeyPrefix](HttpResponse resp) {
 		if (!alive->load())

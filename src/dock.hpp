@@ -231,6 +231,7 @@ private:
 	SwapLabel *cleanVideoStatus_ = nullptr;
 	SwapLabel *cleanVideoNote_ = nullptr;
 	CleanVideoTrackController cleanVideoTrack_;
+	CleanVideoTrackController cleanScreenTrack_{CleanVideoTrackController::Layer::Screen};
 	bool cleanVideoEnabled_ = false;
 	bool cleanVideoPendingRestart_ = false;
 	/** True between STREAMING_STARTING and STREAMING_STARTED/STOPPED so refresh() does not detach during RTMP connect. */

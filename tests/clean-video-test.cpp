@@ -33,6 +33,30 @@ void check(bool condition, const char *label)
 	}
 }
 
+void testCleanScreen()
+{
+	using stormclip::shouldAttachCleanScreen;
+	const std::string server = "rtmp://sgp.clipswarm.ai/live";
+	const std::string key = "rs_AbCdEf123456";
+	check(shouldAttachCleanScreen(true, true, key, server), "dedicated opt-in on ClipSwarm");
+	check(!shouldAttachCleanScreen(false, true, key, server), "screen off by default");
+	check(!shouldAttachCleanScreen(true, false, key, server), "no gap in video slots");
+	check(!shouldAttachCleanScreen(true, true, "", server), "requires restream key");
+	check(!shouldAttachCleanScreen(true, true, key, server + ".example"), "no custom destination");
+	check(!shouldAttachCleanScreen(true, true, key, "rtmp://sgp.clipswarm.ai@example.com/live"),
+	      "no userinfo spoofing");
+	stormclip::ResolvedSceneLayout report;
+	const auto old = stormclip::layoutSignature(report, true, key);
+	report.cleanScreen = true;
+	check(stormclip::layoutSignature(report, true, key) != old, "layer change pushes telemetry");
+	check(stormclip::buildLayoutBody(report, true, key).find("\"cleanScreen\":true") != std::string::npos,
+	      "declares attached layer");
+	check(stormclip::buildLayoutBody(report, false, key).find("cleanScreen") == std::string::npos,
+	      "no stop declaration");
+	check(stormclip::buildLayoutBody(report, true, "").find("cleanScreen") == std::string::npos,
+	      "no direct declaration");
+}
+
 void testBitratePlan()
 {
 	const auto off = stormclip::cleanVideoBitratePlan(false);
@@ -158,6 +182,7 @@ void testConfigRoundTrip()
 
 int main()
 {
+	testCleanScreen();
 	testBitratePlan();
 	testPickCleanFacecamSource();
 	testAttachPreconditions();

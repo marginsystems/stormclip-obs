@@ -683,6 +683,8 @@ std::string buildLayoutBody(const ResolvedSceneLayout &layout, bool streaming, c
 		out += ",\"canvas\":{\"width\":" + std::to_string(layout.canvasWidth) +
 		       ",\"height\":" + std::to_string(layout.canvasHeight) + "}";
 	}
+	if (streaming && layout.cleanScreen && !restreamKeyId.empty())
+		out += ",\"cleanScreen\":true";
 	if (!restreamKeyId.empty())
 		out += ",\"restreamKeyId\":\"" + jsonEscape(restreamKeyId) + "\"";
 	out += "}";

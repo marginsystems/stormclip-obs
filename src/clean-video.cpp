@@ -243,6 +243,22 @@ bool shouldDetachStaleCleanVideoTrack(bool attached, bool streamingStarting, boo
 	return attached && !streamingStarting && !frontendStreamingActive && !outputActive;
 }
 
+bool shouldAttachCleanScreen(bool enabled, bool facecamAttached, const std::string &restreamKeyId,
+			     const std::string &server)
+{
+	if (!enabled || !facecamAttached || restreamKeyId.empty())
+		return false;
+	// Match the complete endpoint, not a substring of an arbitrary custom destination.
+	for (const char *host : {"nyc.clipswarm.ai", "sgp.clipswarm.ai", "ingest.clipswarm.ai"}) {
+		for (const char *scheme : {"rtmp://", "rtmps://"}) {
+			const std::string url = std::string(scheme) + host + "/live";
+			if (server == url || server == url + "/")
+				return true;
+		}
+	}
+	return false;
+}
+
 bool parseCleanVideoConfig(const std::string &json)
 {
 	size_t pos = 0;

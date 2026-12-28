@@ -16,9 +16,7 @@ You should have received a copy of the GNU General Public License along
 with this program. If not, see <https://www.gnu.org/licenses/>
 */
 
-// OBS UI-thread controller for the dedicated Clean Facecam Video Track (Enhanced RTMP v2 Track 1).
-// Creates a private GPU scene + auxiliary obs_view_t at 1280x720 and attaches a 1200 kbps H.264
-// encoder onto OBS's active rtmp_output (slot 1) during OBS_FRONTEND_EVENT_STREAMING_STARTING.
+// Each auxiliary video layer owns its own private scene, view and Enhanced RTMP video slot.
 
 #pragma once
 
@@ -33,38 +31,39 @@ namespace stormclip {
 
 class CleanVideoTrackController {
 public:
-	CleanVideoTrackController() = default;
+	enum class Layer { Facecam = 1, Screen = 2 };
+	explicit CleanVideoTrackController(Layer layer = Layer::Facecam) : layer_(layer) {}
 	~CleanVideoTrackController();
 
 	CleanVideoTrackController(const CleanVideoTrackController &) = delete;
 	CleanVideoTrackController &operator=(const CleanVideoTrackController &) = delete;
 
 	/**
-	 * Attach a dedicated 1280x720 clean facecam encoder to `output` at video encoder index 1.
+	 * Attach a 1280x720 layer in a free slot. The screen scene must exclude the camera.
 	 * Must be called on OBS's UI thread while `output` is created and not yet active
 	 * (OBS_FRONTEND_EVENT_STREAMING_STARTING). On any failure, cleans up completely and returns
 	 * false so Track 0 streaming starts normally.
 	 */
 	bool attachToStreamingOutput(obs_output_t *output, const std::string &camSourceName,
-				     const EncoderChoice &encoderChoice);
+				     const EncoderChoice &encoderChoice, const std::string &excludeCamera = {});
 
 	/** Swap the facecam source inside the private scene on scene switches without restarting the encoder. */
 	void updateSource(const std::string &camSourceName);
 
-	/** True when Track 1 is currently attached. */
+	/** True when this layer is currently attached. */
 	bool attached() const { return attached_; }
 
-	/** True when Track 1's bound OBS output is currently active. */
+	/** True when this layer's bound OBS output is currently active. */
 	bool outputActive() const;
 
 	/** True once libobs confirmed the bound output started connecting ("starting" signal) or became active. */
 	bool outputStartConfirmed() const;
 
-	/** Name of the OBS facecam source currently feeding Track 1, or empty when detached. */
+	/** Name of the OBS source feeding this layer, or empty when detached. */
 	const std::string &activeSourceName() const { return activeSourceName_; }
 
 	/**
-	 * Detach Track 1 and release encoder, auxiliary view, and private scene.
+	 * Detach the layer and release encoder, auxiliary view, and private scene.
 	 * No-op while the bound output or encoder is still active so an in-flight stream is never torn down.
 	 */
 	void detach();
@@ -76,6 +75,8 @@ public:
 	static bool applyMainEncoderBitrate(obs_output_t *output, int targetKbps);
 
 private:
+	const Layer layer_;
+	size_t slot() const { return static_cast<size_t>(layer_); }
 	static void onOutputStartingSignal(void *data, calldata_t *cd);
 
 	obs_view_t *view_ = nullptr;

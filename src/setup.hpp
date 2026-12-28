@@ -160,6 +160,7 @@ Preset activePreset();
 
 /** Load persisted Clean Facecam Layer toggle (`clean-video.json`). */
 bool loadCleanVideoEnabled();
+bool loadCleanScreenEnabled();
 
 /** Persist Clean Facecam Layer toggle (`clean-video.json`). */
 bool saveCleanVideoEnabled(bool enabled);

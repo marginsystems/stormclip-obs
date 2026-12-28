@@ -38,6 +38,12 @@ constexpr int kCleanFacecamKbps = 1200;
 constexpr int kCleanFacecamWidth = 1280;
 constexpr int kCleanFacecamHeight = 720;
 
+// Never guess a hidden display or window capture.
+inline constexpr const char *kCleanScreenScene = "ClipSwarm Clean Screen";
+constexpr int kCleanScreenKbps = 2400;
+bool shouldAttachCleanScreen(bool enabled, bool facecamAttached, const std::string &restreamKeyId,
+			     const std::string &server);
+
 struct CleanVideoBitratePlan {
 	int mainKbps = kTotalVideoBudgetKbps;
 	int facecamKbps = 0;

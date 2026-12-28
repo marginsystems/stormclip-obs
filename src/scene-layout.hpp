@@ -98,6 +98,7 @@ struct ResolvedSceneLayout {
 	int canvasWidth = 0;
 	int canvasHeight = 0;
 	std::vector<ResolvedSourceInfo> sources;
+	bool cleanScreen = false;
 };
 
 using RoleOverrides = std::unordered_map<std::string, VideoSourceRole>;
